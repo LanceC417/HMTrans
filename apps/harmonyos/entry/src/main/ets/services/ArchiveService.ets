@@ -1,7 +1,7 @@
 import { common } from '@kit.AbilityKit'
 import { taskpool } from '@kit.ArkTS'
 import { zlib } from '@kit.BasicServicesKit'
-import { fileIo as fs } from '@kit.CoreFileKit'
+import { fileIo as fs, fileUri } from '@kit.CoreFileKit'
 import { fileNameFromUri, fileTypeLabel } from '../common/Formatters'
 import { errorText } from '../common/ErrorText'
 
@@ -17,9 +17,54 @@ export interface SendableSource {
   sourceFileCount: number
 }
 
-interface DirectorySummary {
+export interface ArchiveDirectorySummary {
   size: number
   count: number
+}
+
+export interface ArchiveStorage {
+  ensureDirectory(path: string): void
+  isDirectory(uri: string): boolean
+  fileSize(path: string): number
+  copyDirectory(sourceUri: string, destinationPath: string): Promise<void>
+  summarizeDirectory(path: string): Promise<ArchiveDirectorySummary>
+  compressDirectory(sourcePath: string, archivePath: string): Promise<void>
+  removeDirectory(path: string): void
+}
+
+class SystemArchiveStorage implements ArchiveStorage {
+  ensureDirectory(path: string): void {
+    try { fs.mkdirSync(path) } catch (_) {}
+  }
+
+  isDirectory(uri: string): boolean {
+    try { return fs.statSync(uri).isDirectory() } catch (_) { return false }
+  }
+
+  fileSize(path: string): number {
+    try { return fs.statSync(path).size } catch (_) { return 0 }
+  }
+
+  async copyDirectory(sourceUri: string, destinationPath: string): Promise<void> {
+    await fs.copy(sourceUri, fileUri.getUriFromPath(destinationPath))
+  }
+
+  async summarizeDirectory(path: string): Promise<ArchiveDirectorySummary> {
+    const values = await taskpool.execute(directorySummaryTask, path) as Array<number>
+    return { size: values[0] ?? 0, count: values[1] ?? 0 }
+  }
+
+  async compressDirectory(sourcePath: string, archivePath: string): Promise<void> {
+    await zlib.compressFile(sourcePath, archivePath, {
+      level: zlib.CompressLevel.COMPRESS_LEVEL_DEFAULT_COMPRESSION,
+      memLevel: zlib.MemLevel.MEM_LEVEL_DEFAULT,
+      strategy: zlib.CompressStrategy.COMPRESS_STRATEGY_DEFAULT_STRATEGY,
+    })
+  }
+
+  removeDirectory(path: string): void {
+    try { fs.rmdirSync(path) } catch (_) {}
+  }
 }
 
 @Concurrent
@@ -60,6 +105,12 @@ function directorySummaryTask(root: string): Array<number> {
 }
 
 export class ArchiveService {
+  private storage: ArchiveStorage
+
+  constructor(storage?: ArchiveStorage) {
+    this.storage = storage ?? new SystemArchiveStorage()
+  }
+
   /** 只有私有暂存副本仍存在时，发送任务才具备续传条件。 */
   sourceExists(path: string | undefined): boolean {
     if (!path || path.length === 0) return false
@@ -68,6 +119,10 @@ export class ArchiveService {
     } catch (_) {
       return false
     }
+  }
+
+  isDirectory(uri: string): boolean {
+    return this.storage.isDirectory(uri)
   }
 
   removePrepared(source: SendableSource): void {
@@ -80,14 +135,14 @@ export class ArchiveService {
   async prepare(uri: string, context: common.UIAbilityContext, transferId: string): Promise<SendableSource> {
     const appRoot = `${context.filesDir}/HMTrans`
     const stagingRoot = `${appRoot}/Staging`
-    this.ensureDirectory(appRoot)
-    this.ensureDirectory(stagingRoot)
-    if (!this.isDirectory(uri)) {
+    this.storage.ensureDirectory(appRoot)
+    this.storage.ensureDirectory(stagingRoot)
+    if (!this.storage.isDirectory(uri)) {
       const displayName = this.safeFileName(fileNameFromUri(uri))
       const sourcesRoot = `${stagingRoot}/Sources`
       const transferRoot = `${sourcesRoot}/${transferId}`
-      this.ensureDirectory(sourcesRoot)
-      this.ensureDirectory(transferRoot)
+      this.storage.ensureDirectory(sourcesRoot)
+      this.storage.ensureDirectory(transferRoot)
       const stagedPath = `${transferRoot}/${displayName}`
       await this.copyPickerSource(uri, stagedPath)
       return {
@@ -95,40 +150,53 @@ export class ArchiveService {
         originalUri: uri,
         displayName,
         isArchive: false,
-        fileSize: this.safeFileSize(stagedPath),
+        fileSize: this.storage.fileSize(stagedPath),
         fileType: fileTypeLabel(displayName),
         stagingOwned: true,
-        sourceSize: this.safeFileSize(stagedPath),
+        sourceSize: this.storage.fileSize(stagedPath),
         sourceFileCount: 1,
       }
     }
 
-    const archiveDir = `${context.filesDir}/HMTrans/Staging/Archives`
-    this.ensureDirectory(archiveDir)
-    const baseName = fileNameFromUri(uri)
-    const sourceSummary = await this.directorySummary(uri)
+    const archiveDir = `${stagingRoot}/Archives`
+    const baseName = this.safeFileName(fileNameFromUri(uri))
+    const sourcesRoot = `${stagingRoot}/Sources`
+    const transferRoot = `${sourcesRoot}/${transferId}`
+    const stagedDirectory = `${transferRoot}/${baseName}`
     const archivePath = `${archiveDir}/${transferId}-${baseName}.zip`
+    this.storage.ensureDirectory(sourcesRoot)
+    this.storage.ensureDirectory(transferRoot)
     try {
-      await zlib.compressFile(uri, archivePath, {
-        level: zlib.CompressLevel.COMPRESS_LEVEL_DEFAULT_COMPRESSION,
-        memLevel: zlib.MemLevel.MEM_LEVEL_DEFAULT,
-        strategy: zlib.CompressStrategy.COMPRESS_STRATEGY_DEFAULT_STRATEGY,
-      })
+      try {
+        await this.storage.copyDirectory(uri, transferRoot)
+      } catch (err) {
+        throw new Error(`Unable to stage selected folder: ${errorText(err)}`)
+      }
+      const sourceSummary = await this.directorySummary(stagedDirectory)
+      if (sourceSummary.count === 0) throw new Error('所选文件夹为空，无法发送')
+      this.storage.ensureDirectory(archiveDir)
+      try {
+        await this.storage.compressDirectory(stagedDirectory, archivePath)
+      } catch (err) {
+        throw new Error(`Unable to compress folder: ${errorText(err)}`)
+      }
+      this.storage.removeDirectory(transferRoot)
+      return {
+        uri: archivePath,
+        originalUri: uri,
+        // 归档只是内部载荷，界面和历史记录仍保留文件夹语义。
+        displayName: baseName,
+        isArchive: true,
+        fileSize: this.storage.fileSize(archivePath),
+        fileType: '文件夹',
+        stagingOwned: true,
+        sourceSize: sourceSummary.size,
+        sourceFileCount: sourceSummary.count,
+      }
     } catch (err) {
-      throw new Error(`Unable to compress folder: ${errorText(err)}`)
-    }
-
-    return {
-      uri: archivePath,
-      originalUri: uri,
-      // 归档只是内部载荷，界面和历史记录仍保留文件夹语义。
-      displayName: baseName,
-      isArchive: true,
-      fileSize: this.safeFileSize(archivePath),
-      fileType: '文件夹',
-      stagingOwned: true,
-      sourceSize: sourceSummary.size,
-      sourceFileCount: sourceSummary.count,
+      this.storage.removeDirectory(transferRoot)
+      this.storage.removeDirectory(archivePath)
+      throw err instanceof Error ? err : new Error(errorText(err))
     }
   }
 
@@ -138,7 +206,7 @@ export class ArchiveService {
     if (!this.sourceExists(stagingPath)) {
       throw new Error('Persistent staging source is missing')
     }
-    const actualSize = this.safeFileSize(stagingPath)
+    const actualSize = this.storage.fileSize(stagingPath)
     return {
       uri: stagingPath,
       originalUri: originalUri ?? stagingPath,
@@ -152,11 +220,11 @@ export class ArchiveService {
     }
   }
 
-  private safeFileSize(uri: string): number {
+  private async directorySummary(root: string): Promise<ArchiveDirectorySummary> {
     try {
-      return fs.statSync(uri).size
-    } catch (_) {
-      return 0
+      return await this.storage.summarizeDirectory(root)
+    } catch (err) {
+      throw new Error(`Unable to inspect selected folder: ${errorText(err)}`)
     }
   }
 
@@ -182,28 +250,4 @@ export class ArchiveService {
     return sanitized
   }
 
-  private isDirectory(uri: string): boolean {
-    try {
-      const stat = fs.statSync(uri)
-      return stat.isDirectory()
-    } catch (_) {
-      return false
-    }
-  }
-
-  private ensureDirectory(path: string): void {
-    try {
-      fs.mkdirSync(path)
-    } catch (_) {
-    }
-  }
-
-  private async directorySummary(root: string): Promise<DirectorySummary> {
-    try {
-      const values = await taskpool.execute(directorySummaryTask, root) as Array<number>
-      return { size: values[0] ?? 0, count: values[1] ?? 0 }
-    } catch (err) {
-      throw new Error(`Unable to inspect selected folder: ${errorText(err)}`)
-    }
-  }
 }

@@ -108,6 +108,7 @@ export class DiscoveryService {
         address: '0.0.0.0',
         port: this.discoveryPort,
       })
+      await udp.setExtraOptions({ broadcast: true })
     } catch (err) {
       this.udp = undefined
       await udp.close().catch(() => {
@@ -145,7 +146,7 @@ export class DiscoveryService {
     }
 
     await sendBeacon()
-    // 两端均在 12 秒后判定设备离线；5 秒心跳允许偶发丢包而不产生单边在线状态。
+    // 两端均在 24 秒后判定设备离线；5 秒心跳允许偶发丢包而不产生单边在线状态。
     this.timer = setInterval(sendBeacon, 5000)
   }
 
@@ -168,22 +169,31 @@ export class DiscoveryService {
    * 设备换了 Wi-Fi 后地址会变，靠它主动把已配对设备找回来，
    * 而不必等下一个广播周期自然撞上。它不改动任何配对状态。
    */
-  probe(address: string): void {
+  async probe(address: string): Promise<void> {
     const udp = this.udp
-    if (!udp || !this.isUsableAddress(address)) {
-      return
+    if (!udp) {
+      throw new Error('UDP 发现服务未运行')
+    }
+    if (!this.isUsableAddress(address)) {
+      throw new Error(`无效的发现地址：${address}`)
     }
     const info = createDeviceInfo(
       this.beaconDeviceName, this.beaconTransferPort, this.deviceId, this.beaconLocalIp,
       this.beaconNetworkName, this.beaconSystemVersion, this.identityFingerprint,
       undefined, this.beaconScreenCastPort, '0.3.0', ['send-h264']
     )
-    udp.send({
-      data: JSON.stringify(info),
-      address: { address: address, port: this.discoveryPort },
-    }).catch((err: Error) => {
-      console.error(`[HMTrans.Discovery] probe failed address=${address}: ${errorText(err)}`)
-    })
+    try {
+      await udp.send({
+        data: JSON.stringify(info),
+        address: { address: address, port: this.discoveryPort },
+      })
+      this.sentBeacons += 1
+      this.lastSentAt = Date.now()
+    } catch (err) {
+      this.failedBeacons += 1
+      this.lastErrorText = errorText(err as Error)
+      throw new Error(this.lastErrorText)
+    }
   }
 
   /** 供本地体检读取的收发计数；不参与任何身份判断或配对决策。 */

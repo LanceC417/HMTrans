@@ -111,7 +111,7 @@ export struct PadSettingsPage {
 
   private receiveDirectoryLabel(): string {
     if (!this.downloadDirectoryReady) return '尚未就绪 · 点击检查'
-    return this.downloadDirectoryPublic ? 'Download/HMTrans · 文件管理器中可见' :
+    return this.downloadDirectoryPublic ? 'Download/HM互传 · 文件管理器中可见' :
       '应用内接收目录 · 本机不支持写入公共下载目录'
   }
 

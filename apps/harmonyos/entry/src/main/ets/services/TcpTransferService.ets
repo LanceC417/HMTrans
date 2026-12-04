@@ -21,6 +21,7 @@ import {
   createPairingResponse,
   createUnpairResponse,
   createReceiveDecision,
+  createTransferAck,
   createTransferResult,
   encodeJsonLine,
   parseJsonLine,
@@ -47,6 +48,7 @@ const MAX_ACTIVE_CONNECTIONS: number = 16
 const CLOSE_GRACE_MS: number = 300
 const CONTROL_RESPONSE_TIMEOUT_MS: number = 30 * 1000
 const VERIFY_RESULT_TIMEOUT_MS: number = 10 * 60 * 1000
+const TRANSFER_ACK_TIMEOUT_MS: number = 500
 const RECEIVE_IDLE_TIMEOUT_MS: number = 60 * 1000
 const STORAGE_SAFETY_MARGIN_BYTES: number = 64 * 1024 * 1024
 // HarmonyOS TCPSocket 的默认缓冲在高延迟 Wi-Fi 下容易让逐块 await send 退化为停等发送。
@@ -58,6 +60,15 @@ const FILE_TRANSFER_SOCKET_OPTIONS: socket.TCPExtraOptions = {
   sendBufferSize: FILE_TRANSFER_SOCKET_BUFFER_BYTES,
   receiveBufferSize: FILE_TRANSFER_SOCKET_BUFFER_BYTES,
   socketTimeout: VERIFY_RESULT_TIMEOUT_MS,
+}
+
+export async function sendTransferAcknowledgement(sendLine: (line: string) => Promise<void>,
+  transferId: string): Promise<void> {
+  const acknowledgement = createTransferAck(transferId)
+  try {
+    await withTimeout(sendLine(encodeJsonLine(acknowledgement)), TRANSFER_ACK_TIMEOUT_MS, 'transfer_ack_timeout')
+  } catch (_) {
+  }
 }
 
 export interface TransferCallbacks {
@@ -387,6 +398,7 @@ export class TcpTransferService {
         }
       }
 
+      callbacks.onStatus('正在等待 Mac 校验结果')
       const resultLine = await withTimeout(inbox.nextLine(), VERIFY_RESULT_TIMEOUT_MS, 'transfer_verify_timeout')
       const result = parseJsonLine<TransferResult>(resultLine)
 
@@ -396,6 +408,8 @@ export class TcpTransferService {
       if (result.type !== 'transfer_success') {
         throw new Error(`接收方报告失败：${result.reason ?? 'unknown'}`)
       }
+      callbacks.onStatus('Mac 校验通过，正在结束连接')
+      await sendTransferAcknowledgement((line: string) => client.send({ data: line }), meta.transferId)
       callbacks.onStatus('发送完成，Mac 校验通过')
     } catch (err) {
       callbacks.onStatus(`发送错误：${errorText(err)}`)

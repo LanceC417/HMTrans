@@ -1,4 +1,5 @@
 import { common } from '@kit.AbilityKit'
+import { UIUtils } from '@kit.ArkUI'
 import { picker } from '@kit.CoreFileKit'
 import { DeviceInfo, FileMeta } from '../common/Protocol'
 import { formatBytes, nowText } from '../common/Formatters'
@@ -44,6 +45,22 @@ export interface PadTransferHost {
   showToast(message: string): void
 }
 
+export interface HMTDocumentPicker {
+  select(options: picker.DocumentSelectOptions): Promise<Array<string>>
+}
+
+class SystemDocumentPicker implements HMTDocumentPicker {
+  private picker: picker.DocumentViewPicker
+
+  constructor(context: common.UIAbilityContext) {
+    this.picker = new picker.DocumentViewPicker(context)
+  }
+
+  async select(options: picker.DocumentSelectOptions): Promise<Array<string>> {
+    return await this.picker.select(options)
+  }
+}
+
 /** 协调文件选择、多目标发送与可持久化的任务控制。 */
 export class PadTransferController {
   private host: PadTransferHost
@@ -81,8 +98,10 @@ export class PadTransferController {
       this.host.statusText = '请等待发现并选择 Mac'
       return
     }
+    // 选择器可能停留很久，返回后设备已被页面生命周期清理。
+    const targets = this.currentSendTargets()
     try {
-      const documentPicker = new picker.DocumentViewPicker(this.host.abilityContext())
+      const documentPicker = this.createDocumentPicker(this.host.abilityContext())
       const options: picker.DocumentSelectOptions = { maxSelectNumber: 50 }
       if (canIUse('SystemCapability.FileManagement.UserFileService.FolderSelection')) {
         options.selectMode = picker.DocumentSelectMode.MIXED
@@ -92,28 +111,36 @@ export class PadTransferController {
         this.host.statusText = '未选择文件'
         return
       }
-      await this.sendUris(uris)
+      await this.sendUris(uris, targets)
     } catch (err) {
       this.host.statusText = `发送失败：${errorText(err)}`
       this.host.showToast('无法读取所选文件，请重新选择')
     }
   }
 
-  async sendUris(uris: Array<string>): Promise<void> {
-    const selectedTargets = this.host.connectedDevices.filter((device: DeviceInfo) =>
-      this.host.selectedDeviceIds.indexOf(device.deviceId) >= 0)
-    const targets = selectedTargets.length > 0 ? selectedTargets :
-      (this.host.connectedDevices.length === 1 ? this.host.connectedDevices : [])
-    if (targets.length === 0) {
+  protected createDocumentPicker(context: common.UIAbilityContext): HMTDocumentPicker {
+    return new SystemDocumentPicker(context)
+  }
+
+  async sendUris(uris: Array<string>, targets?: Array<DeviceInfo>): Promise<void> {
+    const resolvedTargets = targets ?? this.currentSendTargets()
+    if (resolvedTargets.length === 0) {
       this.host.statusText = this.host.connectedDevices.length > 1 ? '请至少选择一台接收设备' : '请等待发现并选择 Mac'
       return
     }
-    await this.outgoingCoordinator.sendUris(uris, targets, this.host.abilityContext(), {
+    await this.outgoingCoordinator.sendUris(uris, resolvedTargets, this.host.abilityContext(), {
       deviceId: this.host.deviceId,
       deviceName: this.host.localDeviceName(),
       fingerprint: this.host.identityFingerprint,
       sharedSecrets: this.host.trustedSharedSecrets,
     }, this.outgoingCallbacks())
+  }
+
+  private currentSendTargets(): Array<DeviceInfo> {
+    const selectedTargets = this.host.connectedDevices.filter((device: DeviceInfo) =>
+      this.host.selectedDeviceIds.indexOf(device.deviceId) >= 0)
+    return selectedTargets.length > 0 ? selectedTargets :
+      (this.host.connectedDevices.length === 1 ? this.host.connectedDevices : [])
   }
 
   transferTargetLabel(): string {
@@ -309,9 +336,10 @@ export class PadTransferController {
 
   private outgoingCallbacks(): OutgoingTransferCallbacks {
     return {
-      // 发送可在应用切到后台后继续。任务状态必须先写回模型并持久化，不能因为页面暂时
-      // 不可见而丢掉最终回执；ArkTS 的 Promise 与 socket 回调均回到当前 JS 运行时。
-      onStatus: (value: string) => { this.host.statusText = value },
+      onStatus: (value: string) => {
+        this.host.statusText = value
+        this.refreshOutgoingUi()
+      },
       onBegin: (options: TransferListItemOptions, deviceId: string) => {
         this.host.activeTransferDeviceIds.set(options.id, deviceId)
         if (this.host.currentTransfers.some((item: TransferListItem) => item.id === options.id)) {
@@ -320,34 +348,46 @@ export class PadTransferController {
           options.timeText = nowText()
           this.upsertCurrentTransfer(options)
         }
+        this.refreshOutgoingUi()
       },
       onProgress: (id: string, current: number, total: number) => {
         const progress = total > 0 ? Math.floor(current / total * 100) : 100
         this.updateCurrentTransfer(id, progress, this.progressDetail(id, current, total))
+        this.refreshOutgoingUi()
       },
-      onComplete: (id: string) => this.completeTransfer(id, true, '发送完成'),
+      onComplete: (id: string) => {
+        this.completeTransfer(id, true, '发送完成')
+        this.refreshOutgoingUi()
+      },
       onPermanentFailure: (id: string, detail: string) => {
         this.host.statusText = `发送失败：${detail}`
         this.transferStore.recordDiagnostic('TRN-SEND-001', detail, id).catch(() => {})
         this.completeTransfer(id, false, `发送失败：${detail}`)
+        this.refreshOutgoingUi()
       },
       onWaiting: (id: string, detail: string) => {
         this.host.activeTransferDeviceIds.delete(id)
         this.transferStore.recordDiagnostic('TRN-SEND-INT', detail, id).catch(() => {})
         this.markCurrentTransferState(id, TransferState.Waiting, '连接中断，已保存断点')
         this.scheduleAutomaticResume(id)
+        this.refreshOutgoingUi()
       },
       onActivity: (active: boolean) => this.host.updateBackgroundTransferActivity(active),
-      onPreparationFailure: (options: TransferListItemOptions, deviceId: string, detail: string) =>
-        {
-          this.host.activeTransferDeviceIds.set(options.id, deviceId)
-          options.timeText = nowText()
-          this.upsertCurrentTransfer(options)
-          this.completeTransfer(options.id, false, detail)
-        },
+      onPreparationFailure: (options: TransferListItemOptions, deviceId: string, detail: string) => {
+        this.host.activeTransferDeviceIds.set(options.id, deviceId)
+        options.timeText = nowText()
+        this.upsertCurrentTransfer(options)
+        this.completeTransfer(options.id, false, detail)
+        this.refreshOutgoingUi()
+      },
       isSourceReferenced: (path: string) => this.host.currentTransfers.some((item: TransferListItem) =>
         item.stagingPath === path),
     }
+  }
+
+  private refreshOutgoingUi(): void {
+    // 模型先同步迁移，再在 UI 线程刷新 V2 节点。
+    this.host.runOnUi(() => UIUtils.flushUIUpdates())
   }
 
   private clearAutomaticResume(id: string): void {

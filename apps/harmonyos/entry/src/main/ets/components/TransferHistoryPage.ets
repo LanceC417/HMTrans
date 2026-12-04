@@ -116,7 +116,7 @@ export struct TransferHistoryPage {
           .each((item) => { this.HistoryListItem(item.item) })
           .key((item: TransferListItem) => item.id)
       }
-      .width('100%').height(this.itemsForGroup(deviceKey).length * 68)
+      .width('100%').height('auto')
       // 分组 List 与内容等高，只负责 ListItem 的左滑删除，不应抢占外层页面的纵向滚动。
       // 两个方向都让父 Scroll 优先消费手势，避免手指落在历史条目上时内层 List 原地回弹。
       .nestedScroll({
@@ -220,35 +220,67 @@ export struct TransferHistoryPage {
 
   @Builder
   private HistoryRow(item: TransferListItem) {
-    Row({ space: 12 }) {
-      if (this.selectionMode) {
-        this.SelectionCheckbox(item)
-      }
-      Text(item.fileType.length > 0 ? item.fileType : 'FILE')
-        .fontSize(this.compactLayout ? 10 : 9).fontWeight(FontWeight.Bold)
-        .fontColor($r('app.color.accent_strong')).width(42).height(42).textAlign(TextAlign.Center)
-        .backgroundColor($r('app.color.accent_surface')).borderRadius(11)
-      Column({ space: 4 }) {
+    if (item.state === TransferState.Failed) {
+      this.FailedHistoryRow(item)
+    } else {
+      Row({ space: 12 }) {
+        if (this.selectionMode) {
+          this.SelectionCheckbox(item)
+        }
+        Text(item.fileType.length > 0 ? item.fileType : 'FILE')
+          .fontSize(this.compactLayout ? 10 : 9).fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.accent_strong')).width(42).height(42).textAlign(TextAlign.Center)
+          .backgroundColor($r('app.color.accent_surface')).borderRadius(11)
+        Column({ space: 4 }) {
+          Text(item.fileName).fontSize(this.compactLayout ? 15 : 13).fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.text_primary')).maxLines(1)
+          Text(`${item.direction} · ${item.timeText} · ${item.detail}`)
+            .fontSize(this.compactLayout ? 12 : 10).fontColor($r('app.color.text_secondary')).maxLines(1)
+        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+        Text(this.stateLabel(item)).fontSize(this.compactLayout ? 11 : 10).fontWeight(FontWeight.Bold)
+          .fontColor(item.state === TransferState.Done ? $r('app.color.success') : $r('app.color.accent'))
+        if (this.isCurrent(item)) {
+          Button(item.state === TransferState.Paused || item.state === TransferState.Waiting ? '继续' : '暂停')
+            .height(36).padding({ left: 14, right: 14 }).fontSize(this.compactLayout ? 12 : 10)
+            .fontColor($r('app.color.accent_strong'))
+            .backgroundColor($r('app.color.accent_soft_surface')).borderRadius(18).onClick(() => this.onTogglePause(item))
+            .accessibilityDescription(`${item.fileName}，${item.state}`)
+          Button('取消')
+            .height(36).padding({ left: 14, right: 14 }).fontSize(this.compactLayout ? 12 : 10)
+            .fontColor($r('app.color.danger'))
+            .backgroundColor($r('app.color.danger_surface')).borderRadius(18).onClick(() => this.onCancel(item))
+        }
+      }.width('100%').height(68).padding({ left: 14, right: 14 })
+      .backgroundColor(this.selectionMode && this.isSelected(item.id) ?
+        $r('app.color.accent_soft_surface') : Color.Transparent)
+    }
+  }
+
+  @Builder
+  private FailedHistoryRow(item: TransferListItem) {
+    Column({ space: 6 }) {
+      Row({ space: 12 }) {
+        if (this.selectionMode) {
+          this.SelectionCheckbox(item)
+        }
+        Text(item.fileType.length > 0 ? item.fileType : 'FILE')
+          .fontSize(this.compactLayout ? 10 : 9).fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.accent_strong')).width(42).height(42).textAlign(TextAlign.Center)
+          .backgroundColor($r('app.color.accent_surface')).borderRadius(11)
         Text(item.fileName).fontSize(this.compactLayout ? 15 : 13).fontWeight(FontWeight.Bold)
-          .fontColor($r('app.color.text_primary')).maxLines(1)
-        Text(`${item.direction} · ${item.timeText} · ${item.detail}`)
-          .fontSize(this.compactLayout ? 12 : 10).fontColor($r('app.color.text_secondary')).maxLines(1)
-      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      Text(this.stateLabel(item)).fontSize(this.compactLayout ? 11 : 10).fontWeight(FontWeight.Bold)
-        .fontColor(item.state === TransferState.Failed ? $r('app.color.danger') :
-          item.state === TransferState.Done ? $r('app.color.success') : $r('app.color.accent'))
-      if (this.isCurrent(item)) {
-        Button(item.state === TransferState.Paused || item.state === TransferState.Waiting ? '继续' : '暂停')
-          .height(36).padding({ left: 14, right: 14 }).fontSize(this.compactLayout ? 12 : 10)
-          .fontColor($r('app.color.accent_strong'))
-          .backgroundColor($r('app.color.accent_soft_surface')).borderRadius(18).onClick(() => this.onTogglePause(item))
-          .accessibilityDescription(`${item.fileName}，${item.state}`)
-        Button('取消')
-          .height(36).padding({ left: 14, right: 14 }).fontSize(this.compactLayout ? 12 : 10)
+          .fontColor($r('app.color.text_primary')).layoutWeight(1).maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(this.stateLabel(item)).fontSize(this.compactLayout ? 11 : 10).fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.danger'))
-          .backgroundColor($r('app.color.danger_surface')).borderRadius(18).onClick(() => this.onCancel(item))
-      }
-    }.width('100%').height(68).padding({ left: 14, right: 14 })
+      }.width('100%')
+      Text(`${item.direction} · ${item.timeText}`)
+        .fontSize(this.compactLayout ? 11 : 10).fontColor($r('app.color.text_secondary'))
+        .padding({ left: this.selectionMode ? 76 : 54 })
+      Text(item.detail).fontSize(this.compactLayout ? 12 : 10).fontColor($r('app.color.danger'))
+        .width('100%').padding({ left: this.selectionMode ? 76 : 54 })
+        .copyOption(CopyOptions.LocalDevice)
+        .accessibilityText(item.detail)
+    }.width('100%').padding({ left: 14, right: 14, top: 13, bottom: 13 })
     .backgroundColor(this.selectionMode && this.isSelected(item.id) ?
       $r('app.color.accent_soft_surface') : Color.Transparent)
   }

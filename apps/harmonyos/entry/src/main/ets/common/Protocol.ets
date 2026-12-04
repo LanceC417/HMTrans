@@ -5,6 +5,7 @@ export const PROTOCOL_VERSION: string = '0.2.0'
 export const DEFAULT_PORT: number = 51888
 export const DEFAULT_CHUNK_SIZE: number = 1048576
 export const DISCOVERY_PORT: number = 51889
+export const DEVICE_TTL_MS: number = 24000
 export const DEFAULT_CAST_PORT: number = 51890
 
 export interface FileMeta {
@@ -106,6 +107,11 @@ export interface TransferResult {
   transferId: string
   sha256?: string | null
   reason?: string | null
+}
+
+export interface TransferAck {
+  type: 'transfer_ack'
+  transferId: string
 }
 
 export interface DeviceInfo {
@@ -270,6 +276,13 @@ export function createTransferResult(transferId: string, sha256: string | null, 
     transferId,
     sha256,
     reason: reason ?? null,
+  }
+}
+
+export function createTransferAck(transferId: string): TransferAck {
+  return {
+    type: 'transfer_ack',
+    transferId,
   }
 }
 

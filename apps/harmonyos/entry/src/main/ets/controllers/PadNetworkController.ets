@@ -2,6 +2,7 @@ import { common } from '@kit.AbilityKit'
 import { wifiManager } from '@kit.ConnectivityKit'
 import {
   DeviceInfo,
+  DEVICE_TTL_MS,
   FileMeta,
   PairingRequest,
   UnpairRequest,
@@ -23,16 +24,18 @@ import { DeviceIdentityService } from '../services/DeviceIdentityService'
 import { PadNetworkHost } from './PadNetworkHost'
 
 /** 24 秒 = 4 个心跳周期。5 秒心跳配 12 秒 TTL 只要连丢两个包就会掉设备，弱网下会反复闪烁。 */
-const DEVICE_TTL_MS: number = 24000
 const DEVICE_PRUNE_INTERVAL_MS: number = 4000
 const FILE_AUTHENTICATION_WINDOW_MS: number = 5 * 60 * 1000
 const MAX_RECENT_FILE_AUTHENTICATIONS: number = 2048
+const RECONNECT_PROBE_DELAYS_MS: Array<number> = [650, 1500, 3000, 5000]
 
 /** 在页面之外管理接收、发现、在线状态与配对决策。 */
 export class PadNetworkController {
   private host: PadNetworkHost
   private deviceIdentityService: DeviceIdentityService = new DeviceIdentityService()
   private recentFileAuthentications: Map<string, number> = new Map()
+  private discoveryGeneration: number = 0
+  private reconnectTimers: Map<string, number> = new Map()
 
   constructor(host: PadNetworkHost) {
     this.host = host
@@ -91,7 +94,9 @@ export class PadNetworkController {
       await this.host.transferService.stopReceive()
     }
     if (this.host.discoveryEnabled) {
-      await this.restartDiscovery()
+      if (!this.host.discoveryService) {
+        await this.restartDiscovery()
+      }
     } else {
       await this.stopDiscovery()
     }
@@ -245,24 +250,20 @@ export class PadNetworkController {
   }
 
   async startDiscovery(): Promise<void> {
-    if (!this.host.discoveryEnabled) {
+    if (!this.host.discoveryEnabled || this.host.discoveryService) {
       return
     }
-    if (this.host.discoveryService) {
-      return
-    }
-    this.host.discoveryService = new DiscoveryService(
-      this.host.deviceId,
-      this.host.identityFingerprint,
-      (device: DeviceInfo): boolean =>
-        this.host.identityMatches(device.deviceId, device.identityFingerprint),
-    )
+    const service = this.createDiscoveryService()
+    this.discoveryGeneration += 1
+    const generation = this.discoveryGeneration
+    this.host.discoveryService = service
     try {
       const knownTargets = this.host.targetIp.length > 0 ? [this.host.targetIp] : []
-      await this.host.discoveryService.start(this.host.localDeviceName(), this.host.localTcpPort, this.host.discoveryPort,
+      await service.start(this.host.localDeviceName(), this.host.localTcpPort, this.host.discoveryPort,
         this.host.localIp, this.host.networkName,
         this.host.localSystemVersion(), this.host.castPort, {
         onDevice: (device: DeviceInfo) => {
+          if (generation !== this.discoveryGeneration || this.host.discoveryService !== service) return
           // 缺少身份指纹的数据包只能视为未验证，不能据此认定已配对设备更换了身份。
           // 只有收到明确且不同的指纹时，才可以撤销本地信任。
           if (this.host.isTrusted(device.deviceId) && device.identityFingerprint &&
@@ -302,14 +303,27 @@ export class PadNetworkController {
           }
         },
         onStatus: (value: string) => {
-          this.host.statusText = value
+          if (generation === this.discoveryGeneration && this.host.discoveryService === service) {
+            this.host.statusText = value
+          }
         },
       }, knownTargets)
     } catch (err) {
-      this.host.discoveryService = undefined
+      if (generation === this.discoveryGeneration && this.host.discoveryService === service) {
+        this.host.discoveryService = undefined
+      }
       this.host.transferStore.recordDiagnostic('TRN-DISC-001', errorText(err)).catch(() => {})
       this.host.statusText = `发现服务启动失败：${errorText(err)}`
     }
+  }
+
+  protected createDiscoveryService(): DiscoveryService {
+    return new DiscoveryService(
+      this.host.deviceId,
+      this.host.identityFingerprint,
+      (device: DeviceInfo): boolean =>
+        this.host.identityMatches(device.deviceId, device.identityFingerprint),
+    )
   }
 
   startDevicePruning(): void {
@@ -334,6 +348,9 @@ export class PadNetworkController {
       clearTimeout(this.host.persistenceTimer)
       this.host.persistenceTimer = undefined
     }
+    this.reconnectTimers.forEach((timer: number) => clearTimeout(timer))
+    this.reconnectTimers.clear()
+    this.host.reconnectingDeviceIds = []
   }
 
   async restartDiscovery(): Promise<void> {
@@ -342,16 +359,7 @@ export class PadNetworkController {
       await this.stopDiscovery()
       return
     }
-    if (this.host.discoveryService) {
-      await this.host.discoveryService.stop()
-      this.host.discoveryService = undefined
-    }
-    this.host.nearbyDevices = []
-    this.host.deviceLastSeenAt.clear()
-    this.host.confirmedDeviceLastSeenAt.clear()
-    if (this.host.selectedDeviceId.length > 0) {
-      this.host.selectedDeviceId = ''
-    }
+    await this.stopDiscovery()
     await this.startDiscovery()
   }
 
@@ -419,9 +427,11 @@ export class PadNetworkController {
   }
 
   async stopDiscovery(): Promise<void> {
-    if (this.host.discoveryService) {
-      await this.host.discoveryService.stop()
-      this.host.discoveryService = undefined
+    this.discoveryGeneration += 1
+    const service = this.host.discoveryService
+    this.host.discoveryService = undefined
+    if (service) {
+      await service.stop()
     }
     this.host.nearbyDevices = []
     this.host.deviceLastSeenAt.clear()
@@ -560,45 +570,110 @@ export class PadNetworkController {
       this.host.statusText = '请先开启连接服务'
       return
     }
-    this.host.reconnectingDeviceIds = this.host.reconnectingDeviceIds.concat([device.deviceId])
+    this.cancelReconnect(device.deviceId)
+    if (this.host.reconnectingDeviceIds.indexOf(device.deviceId) < 0) {
+      this.host.reconnectingDeviceIds = this.host.reconnectingDeviceIds.concat([device.deviceId])
+    }
     const addresses = this.candidateAddresses(device.deviceId)
     this.host.statusText = `正在重新连接：${device.deviceName}`
-    const probeAndWait = (): void => {
-      this.probeTrustedDevices(device.deviceId)
-      setTimeout(() => {
-        this.host.reconnectingDeviceIds =
-          this.host.reconnectingDeviceIds.filter((id: string) => id !== device.deviceId)
-        if (!this.host.isTrusted(device.deviceId)) return
-        const fresh = this.host.nearbyDevices.find((item: DeviceInfo) => item.deviceId === device.deviceId)
-        if (fresh && this.isBidirectionallyAlive(device.deviceId)) {
-          this.host.targetIp = fresh.ip
-          this.host.portText = `${fresh.port}`
-          this.host.saveTarget()
-          this.host.statusText = `已连接：${fresh.deviceName}`
-          return
-        }
-        this.host.statusText = addresses.length === 0 ?
-          `尚未保存 ${device.deviceName} 的地址，等待它出现在附近设备` :
-          `暂未收到 ${device.deviceName} 的回应，配对关系保持不变，可稍后重试`
-      }, 6000)
-    }
-    if (this.host.discoveryService) {
-      probeAndWait()
-      return
-    }
-    this.ensureReceiverAndDiscovery().then(() => {
-      if (!this.host.discoveryService) {
-        this.host.reconnectingDeviceIds =
-          this.host.reconnectingDeviceIds.filter((id: string) => id !== device.deviceId)
+    const reconnect = async (): Promise<void> => {
+      const rebuildExistingDiscovery = this.host.discoveryService !== undefined
+      await this.ensureReceiverAndDiscovery()
+      if (rebuildExistingDiscovery) {
+        await this.restartDiscovery()
+      }
+      const service = this.host.discoveryService
+      if (!service) {
+        this.finishReconnect(device.deviceId)
         this.host.statusText = '发现服务不可用，请稍后重试'
         return
       }
-      probeAndWait()
-    }).catch((err: Error) => {
-      this.host.reconnectingDeviceIds =
-        this.host.reconnectingDeviceIds.filter((id: string) => id !== device.deviceId)
+      const generation = this.discoveryGeneration
+      this.host.statusText = `正在重新连接：${device.deviceName}`
+      const probe = (): void => {
+        if (!this.isReconnectCurrent(device.deviceId, generation, service)) {
+          this.finishReconnect(device.deviceId)
+          return
+        }
+        this.probeTrustedDevices(device.deviceId)
+        this.completeReconnectIfReady(device)
+      }
+      const waitAfterLastProbe = (): void => {
+        const timer = setTimeout(() => {
+          this.reconnectTimers.delete(device.deviceId)
+          if (!this.isReconnectCurrent(device.deviceId, generation, service)) {
+            this.finishReconnect(device.deviceId)
+            return
+          }
+          if (this.completeReconnectIfReady(device)) return
+          if (!this.host.isTrusted(device.deviceId)) {
+            this.finishReconnect(device.deviceId)
+            return
+          }
+          this.finishReconnect(device.deviceId)
+          this.host.statusText = addresses.length === 0 ?
+            `尚未保存 ${device.deviceName} 的地址，等待它出现在附近设备` :
+            `暂未收到 ${device.deviceName} 的回应，配对关系保持不变，可稍后重试`
+        }, 850)
+        this.reconnectTimers.set(device.deviceId, timer)
+      }
+      const scheduleProbe = (index: number): void => {
+        if (index >= RECONNECT_PROBE_DELAYS_MS.length) {
+          waitAfterLastProbe()
+          return
+        }
+        const timer = setTimeout(() => {
+          this.reconnectTimers.delete(device.deviceId)
+          if (!this.isReconnectCurrent(device.deviceId, generation, service)) {
+            this.finishReconnect(device.deviceId)
+            return
+          }
+          probe()
+          if (this.host.reconnectingDeviceIds.indexOf(device.deviceId) >= 0) {
+            scheduleProbe(index + 1)
+          }
+        }, RECONNECT_PROBE_DELAYS_MS[index])
+        this.reconnectTimers.set(device.deviceId, timer)
+      }
+      probe()
+      if (this.host.reconnectingDeviceIds.indexOf(device.deviceId) >= 0) {
+        scheduleProbe(0)
+      }
+    }
+    reconnect().catch((err: Error) => {
+      this.finishReconnect(device.deviceId)
       this.host.statusText = `连接服务恢复失败：${errorText(err)}`
     })
+  }
+
+  private isReconnectCurrent(deviceId: string, generation: number, service: DiscoveryService): boolean {
+    return this.host.reconnectingDeviceIds.indexOf(deviceId) >= 0 &&
+      this.discoveryGeneration === generation && this.host.discoveryService === service
+  }
+
+  private completeReconnectIfReady(device: DeviceInfo): boolean {
+    const fresh = this.host.nearbyDevices.find((item: DeviceInfo) => item.deviceId === device.deviceId)
+    if (!fresh || !this.isBidirectionallyAlive(device.deviceId)) return false
+    this.host.targetIp = fresh.ip
+    this.host.portText = `${fresh.port}`
+    this.host.saveTarget().catch(() => {})
+    this.host.statusText = `已连接：${fresh.deviceName}`
+    this.finishReconnect(device.deviceId)
+    return true
+  }
+
+  private cancelReconnect(deviceId: string): void {
+    const timer = this.reconnectTimers.get(deviceId)
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      this.reconnectTimers.delete(deviceId)
+    }
+  }
+
+  private finishReconnect(deviceId: string): void {
+    this.cancelReconnect(deviceId)
+    this.host.reconnectingDeviceIds =
+      this.host.reconnectingDeviceIds.filter((id: string) => id !== deviceId)
   }
 
   /** 已配对设备的回连候选地址：当前地址优先，其后是历史地址。 */
@@ -625,8 +700,21 @@ export class PadNetworkController {
     if (!service) return
     const ids = deviceId ? [deviceId] : this.host.trustedDeviceIds
     ids.forEach((id: string) => {
-      this.candidateAddresses(id).forEach((address: string) => service.probe(address))
+      this.candidateAddresses(id).forEach((address: string) => this.probeAddress(service, address))
     })
+  }
+
+  private probeAddress(service: DiscoveryService, address: string): void {
+    const onFailure = (err: Error): void => {
+      const detail = errorText(err)
+      this.host.transferStore.recordDiagnostic('TRN-DISC-002', detail).catch(() => {})
+      this.host.statusText = `设备探测失败：${detail}`
+    }
+    try {
+      service.probe(address).catch(onFailure)
+    } catch (err) {
+      onFailure(err as Error)
+    }
   }
 
   /** 用户主动移除设备时，先发出远端撤销通知，再立即清除本机状态。 */

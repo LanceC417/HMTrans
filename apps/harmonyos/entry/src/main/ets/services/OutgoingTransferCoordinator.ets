@@ -200,7 +200,8 @@ export class OutgoingTransferCoordinator {
     const name = fileNameFromUri(uri)
     return { id, groupId, fileName: name, peerName: device.deviceName,
       direction: TransferDirection.Sending, progress: 0, detail,
-      state: TransferState.Failed, timeText: '', startedAt: Date.now(), fileSize: 0, fileType: fileTypeLabel(name), localPath: uri }
+      state: TransferState.Failed, timeText: '', startedAt: Date.now(), fileSize: 0,
+      fileType: this.archiveService.isDirectory(uri) ? '文件夹' : fileTypeLabel(name), localPath: uri }
   }
 
   private cleanup(source: SendableSource): void {

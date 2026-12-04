@@ -1,6 +1,6 @@
 import { common } from '@kit.AbilityKit'
 import { preferences } from '@kit.ArkData'
-import { DEFAULT_CAST_PORT, DEFAULT_PORT, DISCOVERY_PORT, DeviceInfo, FileMeta } from '../common/Protocol'
+import { DEFAULT_CAST_PORT, DEFAULT_PORT, DEVICE_TTL_MS, DISCOVERY_PORT, DeviceInfo, FileMeta } from '../common/Protocol'
 import { HMTRANS_SECURITY_VERSION } from '../common/PairingSecurity'
 import { nowText } from '../common/Formatters'
 import {
@@ -48,7 +48,6 @@ import { PadScreenCastController } from '../controllers/PadScreenCastController'
 import { PadDiagnosticController } from '../controllers/PadDiagnosticController'
 import { PadStorageController } from '../controllers/PadStorageController'
 
-const DEVICE_TTL_MS: number = 12000
 const PREFERENCES_NAME: string = 'HMTrans'
 const PRIVACY_ACCEPTED_KEY: string = 'privacyAccepted'
 const PRIVACY_ACCEPTED_VERSION_KEY: string = 'privacyAcceptedVersion'

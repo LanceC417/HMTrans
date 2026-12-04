@@ -1,8 +1,8 @@
 import { util } from '@kit.ArkTS'
 
 export function stringToArrayBuffer(value: string): ArrayBuffer {
-  const encoder = new util.TextEncoder()
-  return encoder.encodeInto(value).buffer
+  const encoded = new util.TextEncoder('utf-8').encodeInto(value)
+  return encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength)
 }
 
 export function arrayBufferToString(buffer: ArrayBuffer): string {

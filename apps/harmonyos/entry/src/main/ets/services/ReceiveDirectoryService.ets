@@ -1,36 +1,84 @@
 import { common } from '@kit.AbilityKit'
-import { Environment, fileIo as fs, fileUri, picker } from '@kit.CoreFileKit'
+import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit'
 import { fileShare } from '@kit.CoreFileKit'
 import { errorText } from '../common/ErrorText'
 
-/**
- * 接收目录的选取、授权保持与可写性检查。
- *
- * 公共下载目录依赖 FolderObtain 能力，只有平板、2in1 提供，手机没有；而手机上按绝对
- * 路径直写公共目录会被沙箱拒绝。要在两类设备上都落到用户可见的下载目录，正规做法是
- * 让用户用系统选择器指定一次目录，再用 fileShare 把授权持久化，之后每次启动激活即可。
- */
+/** 默认使用系统 DOWNLOAD 模式创建应用目录，失败时回退到已授权目录或应用私有目录。 */
+export interface ReceiveDirectoryAccess {
+  activateDownloadDirectory(context: common.UIAbilityContext): Promise<string>
+  activateSavedDirectory(uri: string): Promise<string>
+  persistDirectoryPermission(uri: string): Promise<void>
+  ensureWritableDirectory(directory: string): void
+}
+
+class SystemReceiveDirectoryAccess implements ReceiveDirectoryAccess {
+  async activateDownloadDirectory(context: common.UIAbilityContext): Promise<string> {
+    const options = new picker.DocumentSaveOptions()
+    options.pickerMode = picker.DocumentPickerMode.DOWNLOAD
+    const selected = await new picker.DocumentViewPicker(context).save(options)
+    if (selected.length === 0) throw new Error('系统下载目录未返回路径')
+    return new fileUri.FileUri(selected[0]).path
+  }
+
+  async activateSavedDirectory(savedUri: string): Promise<string> {
+    try {
+      await fileShare.activatePermission([{ uri: savedUri,
+        operationMode: fileShare.OperationMode.READ_MODE | fileShare.OperationMode.WRITE_MODE }])
+    } catch (_) {
+      // 已激活或不支持重复激活时仍可继续，真正能否写入由 verify 决定。
+    }
+    return `${new fileUri.FileUri(savedUri).path}/HMTrans`
+  }
+
+  async persistDirectoryPermission(uri: string): Promise<void> {
+    await fileShare.persistPermission([{ uri, operationMode: fileShare.OperationMode.READ_MODE |
+      fileShare.OperationMode.WRITE_MODE }])
+  }
+
+  ensureWritableDirectory(directory: string): void {
+    try { fs.mkdirSync(directory, true) } catch (_) {}
+    const testPath = `${directory}/.hmtrans-write-test`
+    let file: fs.File | undefined
+    try {
+      file = fs.openSync(testPath, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.READ_WRITE)
+    } catch (err) {
+      throw new Error(`接收目录不可写：${errorText(err)}`)
+    } finally {
+      if (file) try { fs.closeSync(file) } catch (_) {}
+      try { fs.unlinkSync(testPath) } catch (_) {}
+    }
+  }
+}
+
 export class ReceiveDirectoryService {
   private publicDirectory: boolean = false
+  private access: ReceiveDirectoryAccess
 
-  /** 用户授权过的目录优先；否则平板走公共下载目录，手机退回应用目录保证功能可用。 */
+  constructor(access?: ReceiveDirectoryAccess) {
+    this.access = access ?? new SystemReceiveDirectoryAccess()
+  }
+
+  /** 系统应用目录优先；其次使用用户授权目录，最后退回应用目录保证功能可用。 */
   async prepare(context: common.UIAbilityContext, savedUri: string = ''): Promise<string> {
     const candidates: Array<string> = []
-    const authorized = await this.activateSaved(savedUri)
-    if (authorized.length > 0) candidates.push(authorized)
-    if (canIUse('SystemCapability.FileManagement.File.Environment.FolderObtain')) {
-      try { candidates.push(`${Environment.getUserDownloadDir()}/HMTrans`) } catch (_) {}
+    let lastError = ''
+    try { candidates.push(await this.access.activateDownloadDirectory(context)) } catch (_) {}
+    if (savedUri.length > 0) {
+      try {
+        const authorized = await this.access.activateSavedDirectory(savedUri)
+        if (authorized.length > 0) candidates.push(authorized)
+      } catch (err) {
+        lastError = errorText(err)
+      }
     }
     const privateDirectory = `${context.filesDir}/HMTrans/Received`
     candidates.push(privateDirectory)
 
-    let lastError = ''
     for (const candidate of candidates) {
       // 目录已存在时 mkdir 会抛 File exists，不能据此判定不可用；
       // 唯一判据是 verify 的真实写入探测。
-      try { fs.mkdirSync(candidate, true) } catch (_) {}
       try {
-        this.verify(candidate)
+        this.access.ensureWritableDirectory(candidate)
         this.publicDirectory = candidate !== privateDirectory
         return candidate
       } catch (err) {
@@ -57,37 +105,11 @@ export class ReceiveDirectoryService {
     const selected = await documentPicker.select(options)
     if (selected.length === 0) throw new Error('未选择目录')
     const uri = selected[0]
-    await fileShare.persistPermission([{ uri, operationMode: fileShare.OperationMode.READ_MODE |
-      fileShare.OperationMode.WRITE_MODE }])
+    await this.access.persistDirectoryPermission(uri)
     return uri
   }
 
-  /** 已保存的授权在每次冷启动后都需要重新激活，激活失败说明授权已失效。 */
-  private async activateSaved(savedUri: string): Promise<string> {
-    if (savedUri.length === 0) return ''
-    try {
-      await fileShare.activatePermission([{ uri: savedUri,
-        operationMode: fileShare.OperationMode.READ_MODE | fileShare.OperationMode.WRITE_MODE }])
-    } catch (_) {
-      // 已激活或不支持重复激活时仍可继续，真正能否写入由 verify 决定。
-    }
-    try {
-      return `${new fileUri.FileUri(savedUri).path}/HMTrans`
-    } catch (_) {
-      return ''
-    }
-  }
-
   verify(directory: string): void {
-    const testPath = `${directory}/.hmtrans-write-test`
-    let file: fs.File | undefined
-    try {
-      file = fs.openSync(testPath, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.READ_WRITE)
-    } catch (err) {
-      throw new Error(`接收目录不可写：${errorText(err)}`)
-    } finally {
-      if (file) try { fs.closeSync(file) } catch (_) {}
-      try { fs.unlinkSync(testPath) } catch (_) {}
-    }
+    this.access.ensureWritableDirectory(directory)
   }
 }
