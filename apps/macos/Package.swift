@@ -44,6 +44,11 @@ let package = Package(
             name: "HMTransCoreTests",
             dependencies: ["HMTransCore"],
             path: "Tests/HMTransCoreTests"
+        ),
+        .testTarget(
+            name: "HMTransMacAppTests",
+            dependencies: ["HMTransCore", "HMTransMacApp"],
+            path: "Tests/HMTransMacAppTests"
         )
     ]
 )

@@ -2,12 +2,17 @@ import Foundation
 import Network
 import SystemConfiguration
 
-enum MacNetworkChangeEvent: Sendable {
+enum MacNetworkChangeEvent: Sendable, Equatable {
     /// 链路或地址刚发生变化。上层应立即清除旧网络展示，不等待新 SSID 可读。
     case transitioning
     /// 连续变化已经收敛且默认网络路径可用，可以重建发现和接收服务。
     case ready
 }
+
+typealias NetworkReadyScheduler = @Sendable (
+    DispatchTime,
+    @escaping @Sendable () -> Void
+) -> Void
 
 /// 监听默认网络路径、Wi-Fi 链路和 IPv4 配置变化。
 ///
@@ -17,6 +22,9 @@ enum MacNetworkChangeEvent: Sendable {
 final class MacNetworkChangeMonitor: @unchecked Sendable {
     private let monitor = NWPathMonitor()
     private let queue = DispatchQueue(label: "HMTrans.NetworkChangeMonitor")
+    private let pathStatusProvider: (@Sendable () -> NWPath.Status)?
+    private let readyScheduler: NetworkReadyScheduler?
+    private let startSystemMonitors: Bool
     private let lock = NSLock()
     private var dynamicStore: SCDynamicStore?
     private var onChange: (@Sendable (MacNetworkChangeEvent) -> Void)?
@@ -25,6 +33,24 @@ final class MacNetworkChangeMonitor: @unchecked Sendable {
     private var pathSatisfied = false
     private var transitioning = false
     private var started = false
+    private let readyRetryDelays: [Double] = [0.65, 1.5, 3.0]
+
+    private enum ReadyCheckOutcome {
+        case cancelled
+        case retry
+        case unavailable
+        case ready((@Sendable (MacNetworkChangeEvent) -> Void)?)
+    }
+
+    init(
+        pathStatusProvider: (@Sendable () -> NWPath.Status)? = nil,
+        readyScheduler: NetworkReadyScheduler? = nil,
+        startSystemMonitors: Bool = true
+    ) {
+        self.pathStatusProvider = pathStatusProvider
+        self.readyScheduler = readyScheduler
+        self.startSystemMonitors = startSystemMonitors
+    }
 
     func start(onChange: @escaping @Sendable (MacNetworkChangeEvent) -> Void) {
         let shouldStart = lock.withLock {
@@ -35,21 +61,26 @@ final class MacNetworkChangeMonitor: @unchecked Sendable {
         }
         guard shouldStart else { return }
 
-        startDynamicStoreMonitoring()
-        monitor.pathUpdateHandler = { [weak self] path in
-            guard let self else { return }
-            let wasInitial: Bool = lock.withLock {
-                pathSatisfied = path.status == .satisfied
-                if !receivedInitialPath {
-                    receivedInitialPath = true
-                    return true
-                }
-                return false
+        if startSystemMonitors {
+            startDynamicStoreMonitoring()
+            monitor.pathUpdateHandler = { [weak self] path in
+                self?.pathStatusDidChange(path.status)
             }
-            guard !wasInitial else { return }
-            networkConfigurationDidChange(scheduleReady: path.status == .satisfied)
+            monitor.start(queue: queue)
         }
-        monitor.start(queue: queue)
+    }
+
+    func pathStatusDidChange(_ status: NWPath.Status) {
+        let wasInitial: Bool = lock.withLock {
+            pathSatisfied = status == .satisfied
+            if !receivedInitialPath {
+                receivedInitialPath = true
+                return true
+            }
+            return false
+        }
+        guard !wasInitial else { return }
+        networkConfigurationDidChange()
     }
 
     func stop() {
@@ -70,8 +101,8 @@ final class MacNetworkChangeMonitor: @unchecked Sendable {
         monitor.cancel()
     }
 
-    fileprivate func systemConfigurationDidChange() {
-        networkConfigurationDidChange(scheduleReady: true)
+    func systemConfigurationDidChange() {
+        networkConfigurationDidChange()
     }
 
     private func startDynamicStoreMonitoring() {
@@ -108,7 +139,7 @@ final class MacNetworkChangeMonitor: @unchecked Sendable {
         }
     }
 
-    private func networkConfigurationDidChange(scheduleReady: Bool) {
+    private func networkConfigurationDidChange() {
         let transitionCallback: (@Sendable (MacNetworkChangeEvent) -> Void)?
         let generation: UInt?
         (transitionCallback, generation) = lock.withLock {
@@ -121,23 +152,43 @@ final class MacNetworkChangeMonitor: @unchecked Sendable {
             return (callback, changeGeneration)
         }
         transitionCallback?(.transitioning)
-        guard scheduleReady, let generation else { return }
+        guard let generation else { return }
+        scheduleReadyCheck(generation: generation, attempt: 0, transitionStartedAt: .now())
+    }
 
-        // Wi-Fi 切换会连续发布 link、IPv4 和默认路由事件。短暂等待只用于合并
-        // 这些事件；界面已在上面立即进入切换态，不会继续展示旧网络。
-        queue.asyncAfter(deadline: .now() + 0.65) { [weak self] in
+    private func scheduleReadyCheck(generation: UInt, attempt: Int, transitionStartedAt: DispatchTime) {
+        let deadline = transitionStartedAt + readyRetryDelays[attempt]
+        let action: @Sendable () -> Void = { [weak self] in
             guard let self else { return }
-            let callback = lock.withLock {
-                guard started,
-                      receivedInitialPath,
-                      pathSatisfied,
-                      changeGeneration == generation else {
-                    return nil as (@Sendable (MacNetworkChangeEvent) -> Void)?
+            let outcome = lock.withLock { () -> ReadyCheckOutcome in
+                guard started, receivedInitialPath, changeGeneration == generation else {
+                    return .cancelled
+                }
+                // 显示器链路瞬断后，satisfied 回调可能丢失；不能继续依赖缓存值。
+                pathSatisfied = (pathStatusProvider?() ?? monitor.currentPath.status) == .satisfied
+                guard pathSatisfied else {
+                    return attempt + 1 < readyRetryDelays.count ? .retry : .unavailable
                 }
                 transitioning = false
-                return onChange
+                return .ready(onChange)
             }
-            callback?(.ready)
+            switch outcome {
+            case .cancelled, .unavailable:
+                return
+            case .retry:
+                scheduleReadyCheck(
+                    generation: generation,
+                    attempt: attempt + 1,
+                    transitionStartedAt: transitionStartedAt
+                )
+            case .ready(let callback):
+                callback?(.ready)
+            }
+        }
+        if let readyScheduler {
+            readyScheduler(deadline, action)
+        } else {
+            queue.asyncAfter(deadline: deadline, execute: action)
         }
     }
 }

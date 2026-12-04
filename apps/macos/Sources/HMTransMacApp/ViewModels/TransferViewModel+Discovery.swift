@@ -2,6 +2,20 @@ import Darwin
 import Foundation
 import HMTransCore
 
+protocol DeviceDiscovering: AnyObject, Sendable {
+    func start(onDevice: @escaping @Sendable (DeviceInfo) -> Void) throws
+    func stop()
+    func probe(address: String) throws
+}
+
+extension DiscoveryService: DeviceDiscovering {}
+
+typealias DiscoveryServiceFactory = @MainActor @Sendable (
+    UInt16,
+    String,
+    String
+) -> any DeviceDiscovering
+
 /// 设备发现与身份去重独立于传输状态，确保回退 TCP 探测不会创建第二个物理设备。
 @MainActor
 extension TransferViewModel {
@@ -12,25 +26,33 @@ extension TransferViewModel {
             return false
         }
         discovery?.stop()
-        let service = DiscoveryService(
-            // 设备名已在 ViewModel 初始化时读取并缓存。网络切换期间再次调用
-            // Host.current().localizedName 可能等待系统完成主机名/网络配置，阻塞 MainActor。
-            deviceName: deviceName,
-            transferPort: localTCPPort,
-            screenCastPort: localScreenCastPort,
-            discoveryPort: localDiscoveryPort,
-            deviceId: deviceId,
-            identityFingerprint: identityFingerprint,
-            shouldAcknowledge: { device in
-                TrustedDevicesStore.matches(device.deviceId, fingerprint: device.identityFingerprint)
-            }
-        )
+        discoveryGeneration &+= 1
+        let generation = discoveryGeneration
+        let service: any DeviceDiscovering
+        if let discoveryFactory {
+            service = discoveryFactory(localDiscoveryPort, deviceId, identityFingerprint)
+        } else {
+            service = DiscoveryService(
+                // 设备名已在 ViewModel 初始化时读取并缓存。网络切换期间再次调用
+                // Host.current().localizedName 可能等待系统完成主机名/网络配置，阻塞 MainActor。
+                deviceName: deviceName,
+                transferPort: localTCPPort,
+                screenCastPort: localScreenCastPort,
+                discoveryPort: localDiscoveryPort,
+                deviceId: deviceId,
+                identityFingerprint: identityFingerprint,
+                shouldAcknowledge: { device in
+                    TrustedDevicesStore.matches(device.deviceId, fingerprint: device.identityFingerprint)
+                }
+            )
+        }
         discovery = service
         do {
             try service.start { [weak self] device in
                 Task { @MainActor in
-                    guard let self, self.discoveryEnabled else {
-                        self?.stopDiscovery()
+                    guard let self, self.discoveryEnabled,
+                          self.discoveryGeneration == generation,
+                          self.discovery === service else {
                         return
                     }
                     self.mergeDiscoveredDevice(device)
@@ -42,7 +64,7 @@ extension TransferViewModel {
             }
             return true
         } catch {
-            discovery = nil
+            if discoveryGeneration == generation { discovery = nil }
             recordDiagnostic(code: "TRN-DISC-001", module: "discovery", message: "\(error)")
             status = "设备发现启动失败：\(error)"
             return false
@@ -50,6 +72,8 @@ extension TransferViewModel {
     }
 
     func stopDiscovery() {
+        cancelReconnectTasks()
+        discoveryGeneration &+= 1
         discovery?.stop()
         discovery = nil
         nearbyDevices = []
@@ -211,13 +235,21 @@ extension TransferViewModel {
     /// 向一组地址发定向发现报文，让已配对设备在新网段里被主动找回，而不必等下一次广播周期。
     func probe(addresses: [String]) {
         guard let discovery else { return }
-        for address in addresses { discovery.probe(address: address) }
+        for address in addresses {
+            do {
+                try discovery.probe(address: address)
+            } catch {
+                let detail = "\(error)"
+                recordDiagnostic(code: "TRN-DISC-002", module: "discovery", message: detail)
+                status = "设备探测失败：\(detail)"
+            }
+        }
     }
 
     /// 网络恢复后主动探测所有已配对设备。信任关系不因探测结果变化。
     func probeTrustedDevices() {
         for device in persistedDevices where TrustedDevicesStore.contains(device.id) {
-            probe(addresses: candidateAddresses(for: device))
+            scheduleReconnectProbes(for: device, restartDiscovery: false, showProgress: false)
         }
     }
 

@@ -19,7 +19,10 @@ final class TransferStore: @unchecked Sendable {
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
-    init() {
+    private let databaseURL: URL?
+
+    init(databaseURL: URL? = nil) {
+        self.databaseURL = databaseURL
         encoder.dateEncodingStrategy = .millisecondsSince1970
         decoder.dateDecodingStrategy = .millisecondsSince1970
         queue.setSpecific(key: queueKey, value: 1)
@@ -165,20 +168,25 @@ final class TransferStore: @unchecked Sendable {
 
     private func openDatabase() {
         let fileManager = FileManager.default
-        let root = (try? fileManager.url(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: true
-        ))?.appendingPathComponent("HMTrans", isDirectory: true)
-        guard let root else { return }
-        do {
-            try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
-        } catch {
-            report("create database directory", detail: error.localizedDescription)
-            return
+        let path: String
+        if let databaseURL {
+            path = databaseURL.path
+        } else {
+            let root = (try? fileManager.url(
+                for: .applicationSupportDirectory,
+                in: .userDomainMask,
+                appropriateFor: nil,
+                create: true
+            ))?.appendingPathComponent("HMTrans", isDirectory: true)
+            guard let root else { return }
+            do {
+                try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+            } catch {
+                report("create database directory", detail: error.localizedDescription)
+                return
+            }
+            path = root.appendingPathComponent("HMTrans.sqlite3").path
         }
-        let path = root.appendingPathComponent("HMTrans.sqlite3").path
         guard sqlite3_open(path, &database) == SQLITE_OK else {
             report("open database")
             database = nil

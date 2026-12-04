@@ -46,10 +46,12 @@ final class TransferViewModel {
     var backgroundTransferProtection: Bool = UserDefaults.standard.object(forKey: "backgroundTransferProtection") as? Bool ?? true
 
     let receiver = PersistentFileReceiver()
-    let store = TransferStore()
+    let store: TransferStore
     let screenCast = ScreenCastManager()
     let progressUpdateThrottle = TransferProgressThrottle()
-    var discovery: DiscoveryService?
+    var discovery: (any DeviceDiscovering)?
+    let discoveryFactory: DiscoveryServiceFactory?
+    var discoveryGeneration: UInt = 0
     private var didBootstrap = false
     var lastFallbackScan = Date.distantPast
     var deviceLastSeenAt: [String: Date] = [:]
@@ -72,6 +74,7 @@ final class TransferViewModel {
     var pruneTask: Task<Void, Never>?
     private var pairingTask: Task<Void, Never>?
     var receiverRestartTask: Task<Void, Never>?
+    var reconnectTasks: [String: Task<Void, Never>] = [:]
     var persistenceTask: Task<Void, Never>?
     let deviceId: String
     let deviceName: String
@@ -162,7 +165,12 @@ final class TransferViewModel {
         """
     }
 
-    init() {
+    init(
+        store: TransferStore = TransferStore(),
+        discoveryFactory: DiscoveryServiceFactory? = nil
+    ) {
+        self.store = store
+        self.discoveryFactory = discoveryFactory
         deviceName = Host.current().localizedName ?? "Mac"
         let pairingIdentity = PairingConfigurationStore.localIdentity()
         deviceId = pairingIdentity.deviceID
@@ -204,6 +212,8 @@ final class TransferViewModel {
         pruneTask?.cancel()
         pairingTask?.cancel()
         receiverRestartTask?.cancel()
+        reconnectTasks.values.forEach { $0.cancel() }
+        reconnectTasks.removeAll()
         persistenceTask?.cancel()
         networkChangeMonitor.stop()
         screenCast.stopService()
@@ -645,7 +655,7 @@ final class TransferViewModel {
                         )
                         self.persist(device: device)
                         self.useDevice(device)
-                        self.discovery?.probe(address: device.ip)
+                        try? self.discovery?.probe(address: device.ip)
                         self.status = "配对成功，正在确认连接：\(device.deviceName)"
                     } else {
                         self.status = "配对失败：配对码错误或已过期"
@@ -826,27 +836,101 @@ final class TransferViewModel {
         if !receiverRunning {
             scheduleReceiverRecovery(after: .milliseconds(100))
         }
-        reconnectingDeviceIDs.insert(device.id)
+        scheduleReconnectProbes(for: device, restartDiscovery: true, showProgress: true)
+    }
+
+    private static let reconnectProbeDelays: [Duration] = [
+        .milliseconds(650),
+        .milliseconds(1500),
+        .seconds(3),
+    ]
+
+    func scheduleReconnectProbes(
+        for device: PersistedDevice,
+        restartDiscovery: Bool,
+        showProgress: Bool
+    ) {
+        reconnectTasks[device.id]?.cancel()
+        guard discoveryEnabled else {
+            if showProgress { status = "请先开启连接服务" }
+            return
+        }
         let addresses = candidateAddresses(for: device)
-        status = "正在重新连接：\(device.name)"
-        probe(addresses: addresses)
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(6))
-            guard let self else { return }
-            self.reconnectingDeviceIDs.remove(device.id)
-            guard TrustedDevicesStore.contains(device.id) else { return }
-            if let fresh = self.nearbyDevices.first(where: { $0.deviceId == device.id }),
-               self.isBidirectionallyConnected(fresh) {
-                self.host = fresh.ip
-                self.portText = String(fresh.port)
-                self.rememberTarget()
-                self.status = "已连接：\(fresh.deviceName)"
+        if showProgress {
+            reconnectingDeviceIDs.insert(device.id)
+            status = "正在重新连接：\(device.name)"
+        }
+        if restartDiscovery || discovery == nil {
+            guard startDiscovery() else {
+                reconnectTasks[device.id] = nil
+                reconnectingDeviceIDs.remove(device.id)
                 return
             }
+        }
+        let generation = discoveryGeneration
+        probe(addresses: addresses)
+        if completeReconnectIfReady(for: device, showProgress: showProgress) { return }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            for delay in Self.reconnectProbeDelays {
+                do {
+                    try await Task.sleep(for: delay)
+                } catch {
+                    return
+                }
+                guard self.isReconnectActive(device.id, generation: generation) else { return }
+                self.probe(addresses: addresses)
+                if self.completeReconnectIfReady(for: device, showProgress: showProgress) { return }
+            }
+
+            do {
+                try await Task.sleep(for: .milliseconds(850))
+            } catch {
+                return
+            }
+            guard self.isReconnectActive(device.id, generation: generation) else { return }
+            if self.completeReconnectIfReady(for: device, showProgress: showProgress) { return }
+            self.finishReconnect(device: device)
+            guard showProgress, TrustedDevicesStore.contains(device.id) else { return }
             self.status = addresses.isEmpty
                 ? "尚未保存 \(device.name) 的地址，等待它出现在附近设备"
                 : "暂未收到 \(device.name) 的回应，配对关系保持不变，可稍后重试"
         }
+        reconnectTasks[device.id] = task
+    }
+
+    private func isReconnectActive(_ deviceID: String, generation: UInt) -> Bool {
+        discoveryGeneration == generation
+            && discovery != nil
+            && TrustedDevicesStore.contains(deviceID)
+    }
+
+    @discardableResult
+    private func completeReconnectIfReady(
+        for device: PersistedDevice,
+        showProgress: Bool
+    ) -> Bool {
+        guard let fresh = nearbyDevices.first(where: { $0.deviceId == device.id }),
+              isBidirectionallyConnected(fresh) else { return false }
+        if showProgress {
+            host = fresh.ip
+            portText = String(fresh.port)
+            rememberTarget()
+            status = "已连接：\(fresh.deviceName)"
+        }
+        finishReconnect(device: device)
+        return true
+    }
+
+    private func finishReconnect(device: PersistedDevice) {
+        reconnectTasks[device.id] = nil
+        reconnectingDeviceIDs.remove(device.id)
+    }
+
+    func cancelReconnectTasks() {
+        reconnectTasks.values.forEach { $0.cancel() }
+        reconnectTasks.removeAll()
+        reconnectingDeviceIDs.removeAll()
     }
 
     func clearSavedTarget() {
@@ -958,7 +1042,7 @@ final class TransferViewModel {
                                 self.deviceLastSeenAt[device.deviceId] = Date()
                                 self.mergeDiscoveredDevice(device)
                                 self.useDevice(device)
-                                self.discovery?.probe(address: device.ip)
+                                try? self.discovery?.probe(address: device.ip)
                                 self.status = "已与 \(device.deviceName) 完成安全配对，正在确认连接"
                             }
                         }
