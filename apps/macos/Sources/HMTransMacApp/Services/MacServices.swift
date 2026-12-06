@@ -206,6 +206,8 @@ func localIPv4Addresses() -> [String] {
 
 func tcpPortIsOpen(host: String, port: UInt16, timeout: TimeInterval) -> Bool {
     guard let nwPort = NWEndpoint.Port(rawValue: port) else { return false }
+    let probeStartedAt = Date()
+    logFlow("PORT-PROBE-START", "host=\(host)|port=\(port)|timeout=\(timeout)")
     let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
     let queue = DispatchQueue(label: "HMTrans.PortProbe", qos: .utility)
     let semaphore = DispatchSemaphore(value: 0)
@@ -214,18 +216,27 @@ func tcpPortIsOpen(host: String, port: UInt16, timeout: TimeInterval) -> Bool {
     connection.stateUpdateHandler = { state in
         switch state {
         case .ready:
+            logFlow("PORT-PROBE-STATE", "host=\(host)|state=ready|elapsed=\(Date().timeIntervalSince(probeStartedAt))")
             box.markReady()
             semaphore.signal()
-        case .failed, .cancelled:
+        case .failed(let error):
+            logFlow("PORT-PROBE-STATE", "host=\(host)|state=failed|error=\(error.localizedDescription)|elapsed=\(Date().timeIntervalSince(probeStartedAt))")
             semaphore.signal()
+        case .cancelled:
+            logFlow("PORT-PROBE-STATE", "host=\(host)|state=cancelled|elapsed=\(Date().timeIntervalSince(probeStartedAt))")
+            semaphore.signal()
+        case .waiting(let error):
+            logFlow("PORT-PROBE-STATE", "host=\(host)|state=waiting|error=\(error.localizedDescription)|elapsed=\(Date().timeIntervalSince(probeStartedAt))")
         default:
-            break
+            logFlow("PORT-PROBE-STATE", "host=\(host)|state=other|elapsed=\(Date().timeIntervalSince(probeStartedAt))")
         }
     }
     connection.start(queue: queue)
     let result = semaphore.wait(timeout: .now() + timeout)
     connection.cancel()
-    return result == .success && box.isReady
+    let ready = result == .success && box.isReady
+    logFlow("PORT-PROBE-RESULT", "host=\(host)|ready=\(ready)|elapsed=\(Date().timeIntervalSince(probeStartedAt))")
+    return ready
 }
 
 /// 在 Network.framework 回调队列与调用线程之间保护探测结果。
@@ -254,6 +265,98 @@ func ipv4String(from address: sockaddr_in) -> String {
 func fileTypeLabel(_ fileName: String) -> String {
     let ext = URL(fileURLWithPath: fileName).pathExtension.trimmingCharacters(in: .whitespacesAndNewlines)
     return ext.isEmpty ? "文件" : ext.uppercased()
+}
+
+/// 文件类型分类，与鸿蒙端 fileKindOf 的判定规则保持一致。
+enum FileKind: String {
+    case folder, image, video, audio, archive, android, apple, document, code, font, other
+}
+
+private let imageExtensions: Set<String> = [
+    "jpg", "jpeg", "png", "gif", "heic", "heif", "webp", "bmp", "tiff", "tif", "svg", "ico", "avif", "raw", "dng",
+]
+private let videoExtensions: Set<String> = [
+    "mp4", "mov", "m4v", "mkv", "avi", "wmv", "flv", "webm", "mpeg", "mpg", "3gp", "ts", "mts", "m2ts", "rmvb",
+]
+private let audioExtensions: Set<String> = [
+    "mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "wma", "aiff", "aif", "mid", "midi", "ape",
+]
+private let archiveExtensions: Set<String> = [
+    "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst", "iso", "deb", "rpm",
+]
+private let androidExtensions: Set<String> = ["apk", "xapk", "apks", "aab"]
+private let appleExtensions: Set<String> = ["dmg", "pkg", "ipa", "ipsw"]
+private let documentExtensions: Set<String> = [
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "rtf", "md", "markdown", "csv", "pages", "numbers",
+    "key", "odt", "ods", "odp", "epub", "mobi",
+]
+private let codeExtensions: Set<String> = [
+    "swift", "ts", "tsx", "js", "jsx", "ets", "java", "kt", "py", "go", "rs", "c", "h", "cpp", "hpp", "m", "mm",
+    "rb", "php", "sh", "bash", "zsh", "json", "yaml", "yml", "toml", "xml", "html", "css", "scss", "sql", "vue",
+]
+private let fontExtensions: Set<String> = ["ttf", "otf", "ttc", "woff", "woff2"]
+
+/// 判定文件类型。文件夹由 fileType 决定，因为目录树与 zip 归档的显示名不带扩展名。
+func fileKind(of fileName: String, fileType: String = "") -> FileKind {
+    if fileType == "文件夹" { return .folder }
+    let ext = URL(fileURLWithPath: fileName).pathExtension.lowercased()
+    guard !ext.isEmpty else { return .other }
+    // 安装包优先于压缩包判定：apk 与 dmg 既是包体也是归档。
+    if androidExtensions.contains(ext) { return .android }
+    if appleExtensions.contains(ext) { return .apple }
+    if imageExtensions.contains(ext) { return .image }
+    if videoExtensions.contains(ext) { return .video }
+    if audioExtensions.contains(ext) { return .audio }
+    if archiveExtensions.contains(ext) { return .archive }
+    if documentExtensions.contains(ext) { return .document }
+    if codeExtensions.contains(ext) { return .code }
+    if fontExtensions.contains(ext) { return .font }
+    return .other
+}
+
+/// 类型对应的 SVG 资源名。图标来自 Tabler Icons（MIT），与鸿蒙端共用同一份文件，
+/// 保证两端视觉完全一致。
+func fileKindAssetName(_ kind: FileKind) -> String {
+    switch kind {
+    case .folder: return "icon_kind_folder"
+    case .image: return "icon_kind_image"
+    case .video: return "icon_kind_video"
+    case .audio: return "icon_kind_audio"
+    case .archive: return "icon_kind_archive"
+    case .android: return "icon_kind_android"
+    case .apple: return "icon_kind_apple"
+    case .document: return "icon_kind_document"
+    case .code: return "icon_kind_code"
+    case .font: return "icon_kind_font"
+    case .other: return "icon_kind_file"
+    }
+}
+
+/// 从应用资源包加载类型图标。SVG 由 NSImage 直接渲染，无需预编译为位图。
+func fileKindImage(_ kind: FileKind) -> NSImage? {
+    let name = fileKindAssetName(kind)
+    guard let url = Bundle.module.url(forResource: name, withExtension: "svg"),
+          let data = try? Data(contentsOf: url) else {
+        return nil
+    }
+    return NSImage(data: data)
+}
+
+/// 类型的中文说明，用于无障碍朗读。
+func fileKindName(_ kind: FileKind) -> String {
+    switch kind {
+    case .folder: return "文件夹"
+    case .image: return "图片"
+    case .video: return "视频"
+    case .audio: return "音频"
+    case .archive: return "压缩包"
+    case .android: return "安卓应用"
+    case .apple: return "苹果镜像"
+    case .document: return "文档"
+    case .code: return "代码"
+    case .font: return "字体"
+    case .other: return "文件"
+    }
 }
 
 func isLocalIPv4Address(_ host: String) -> Bool {

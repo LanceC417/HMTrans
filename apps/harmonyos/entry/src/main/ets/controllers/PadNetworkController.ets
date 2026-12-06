@@ -1,10 +1,12 @@
 import { common } from '@kit.AbilityKit'
+import { UIUtils } from '@kit.ArkUI'
 import { wifiManager } from '@kit.ConnectivityKit'
 import {
   DeviceInfo,
   DEVICE_TTL_MS,
   FileMeta,
   PairingRequest,
+  supportsStreamingTree,
   UnpairRequest,
   wifiIpAddress,
 } from '../common/Protocol'
@@ -17,6 +19,7 @@ import {
 } from '../common/PairingSecurity'
 import { fileTypeLabel, formatBytes, nowText } from '../common/Formatters'
 import { errorText } from '../common/ErrorText'
+import { logFlow, logWarn } from '../common/TransferLog'
 import { TransferDirection, TransferListItem, TransferState } from '../models/TransferListItem'
 import { SendableSource } from '../services/ArchiveService'
 import { DiscoveryService, DiscoveryStats } from '../services/DiscoveryService'
@@ -29,6 +32,32 @@ const FILE_AUTHENTICATION_WINDOW_MS: number = 5 * 60 * 1000
 const MAX_RECENT_FILE_AUTHENTICATIONS: number = 2048
 const RECONNECT_PROBE_DELAYS_MS: Array<number> = [650, 1500, 3000, 5000]
 
+/**
+ * 连接保活参数。
+ *
+ * 连接状态以前完全挂在 UDP 上：发现包一丢，TCP 兜底又只在收到发现包时才触发，
+ * 于是 24 秒 TTL 到期就翻转成未连接——这正是「手机已连接、Mac 未连接」和
+ * 「无操作两分钟双双掉线」的机制。保活器改成独立定时器主动走 TCP，
+ * 并要求连续多次失败才降级，单次丢包不再影响状态。
+ */
+const LINK_PROBE_INTERVAL_MS: number = 5000
+const LINK_PROBE_TIMEOUT_MS: number = 1500
+/** 连续失败达此次数才把设备降级为未连接。单次探测失败不允许翻转 UI。 */
+const LINK_FAILURE_THRESHOLD: number = 3
+/** 距上次成功超过该时长即视为掉线，与失败计数互为兜底。 */
+const LINK_ALIVE_TTL_MS: number = 30000
+/**
+ * 单轮探测链最长要遍历 6 个候选地址（连接与回执各有 1.5 秒超时），
+ * 超过这个时长仍留在 in-flight，说明 Promise 在后台冻结/页面销毁时丢了回调。
+ * 不回收就会永久跳过该设备，「已连接」状态再也回不来。
+ */
+const LINK_PROBE_STALE_MS: number = 20000
+/**
+ * 定时器两次 tick 间隔超过这个值，说明应用刚被系统挂起/休眠过。
+ * 恢复后必须按「强制重测」处理：清掉可能残留的 in-flight 并立即补测。
+ */
+const LINK_PROBE_RESUME_GAP_MS: number = LINK_PROBE_INTERVAL_MS * 4
+
 /** 在页面之外管理接收、发现、在线状态与配对决策。 */
 export class PadNetworkController {
   private host: PadNetworkHost
@@ -36,6 +65,22 @@ export class PadNetworkController {
   private recentFileAuthentications: Map<string, number> = new Map()
   private discoveryGeneration: number = 0
   private reconnectTimers: Map<string, number> = new Map()
+  private tcpProbeInFlight: Map<string, boolean> = new Map()
+  private lastTcpProbeAt: Map<string, number> = new Map()
+  /** 保活成功时间。连接状态以它为准，不再依赖 UDP 到达时间。 */
+  private linkAliveAt: Map<string, number> = new Map()
+  /** 连续保活失败次数。只有达到阈值才允许降级。 */
+  private linkFailureStreak: Map<string, number> = new Map()
+  private linkProbeInFlight: Map<string, boolean> = new Map()
+  /** 每台设备本轮探测的启动时间，用于回收被后台冻结掐断的遗留 in-flight。 */
+  private linkProbeStartedAt: Map<string, number> = new Map()
+  /** 最近一次保活循环执行时间，用来识别应用被挂起造成的定时器空档。 */
+  private lastLinkProbeRunAt: number = 0
+  /** 每台设备最近一次发起探测的时间，只用于 LINK-* 诊断（成功回调不清除）。 */
+  private lastLinkProbeAttemptAt: Map<string, number> = new Map()
+  /** 上一次推给界面的在线设备集合，避免时间流逝（TTL 到期）不触发 ArkUI 刷新。 */
+  private lastPublishedAliveIds: Array<string> = []
+  private linkProbeTimer?: number
 
   constructor(host: PadNetworkHost) {
     this.host = host
@@ -53,9 +98,12 @@ export class PadNetworkController {
     const sourceSummary = meta.sourceKind === 'folder' ?
       `${meta.sourceFileCount ?? 0} 个文件 · 原始 ${formatBytes(meta.sourceSize ?? meta.fileSize)}` :
       formatBytes(meta.sourceSize ?? meta.fileSize)
+    // 文件夹在协议里的 fileName 可能是内部 zip 名，历史记录必须展示真实文件夹名与类型。
+    const isFolder = meta.sourceKind === 'folder'
+    const displayName = isFolder ? (meta.sourceName ?? meta.fileName) : meta.fileName
     this.host.upsertCurrentTransfer({
       id: meta.transferId,
-      fileName: meta.fileName,
+      fileName: displayName,
       peerName: meta.senderName ?? meta.senderPlatform ?? 'Mac',
       direction: TransferDirection.Receiving,
       progress: 0,
@@ -64,7 +112,7 @@ export class PadNetworkController {
       timeText: nowText(),
       startedAt: Date.now(),
       fileSize: meta.fileSize,
-      fileType: fileTypeLabel(meta.fileName),
+      fileType: isFolder ? '文件夹' : fileTypeLabel(meta.fileName),
       sourceSize: meta.sourceSize ?? meta.fileSize,
       sourceFileCount: meta.sourceFileCount ?? 1,
       deviceId: historyDeviceId,
@@ -73,9 +121,15 @@ export class PadNetworkController {
 
   // MARK: 接收与发现回调
 
+  /** 与发送路径的刷新约定一致：模型迁移后必须显式刷新 V2 节点，否则界面停留在旧状态。 */
+  private refreshReceiveUi(): void {
+    this.host.runOnUi(() => UIUtils.flushUIUpdates())
+  }
+
   showIncomingPrompt(meta: FileMeta): Promise<boolean> {
     const sender = meta.senderName ?? meta.senderPlatform ?? '未知设备'
-    return this.host.confirmReceive(sender, meta.fileName, formatBytes(meta.fileSize))
+    const displayName = meta.sourceKind === 'folder' ? (meta.sourceName ?? meta.fileName) : meta.fileName
+    return this.host.confirmReceive(sender, displayName, formatBytes(meta.fileSize))
   }
 
   async ensureReceiverAndDiscovery(): Promise<void> {
@@ -104,6 +158,8 @@ export class PadNetworkController {
 
   async startReceiver(context: common.UIAbilityContext): Promise<boolean> {
     try {
+      // 接收服务必须知道本机设备 ID，否则无法应答对端的连接保活探测。
+      this.host.transferService.setLocalDeviceId(this.host.deviceId)
       await this.host.transferService.startReceiver(context, this.host.localTcpPort, {
         onStatus: (value: string) => {
           this.host.runOnUi(() => {
@@ -120,10 +176,12 @@ export class PadNetworkController {
             this.beginIncomingTransfer(meta)
             this.host.updateCurrentTransfer(meta.transferId, progressValue,
               this.host.progressDetail(meta.transferId, current, total))
+            this.refreshReceiveUi()
           }
         },
         onReceived: (meta: FileMeta, path: string) => {
           this.host.completeTransfer(meta.transferId, true, `已保存到 ${path}`, path)
+          this.refreshReceiveUi()
           this.host.markReceivedFilePublished(meta.transferId, meta.fileName, path).catch((err: Error) => {
             this.host.updateHistoryDetail(meta.transferId, `文件打开索引更新失败：${errorText(err)}`)
           })
@@ -131,13 +189,20 @@ export class PadNetworkController {
         onFailed: (meta: FileMeta, reason: string) => {
           this.host.transferStore.recordDiagnostic(this.errorCodeForReason(reason), reason, meta.transferId).catch(() => {})
           this.host.completeTransfer(meta.transferId, false, this.userMessageForReason(reason))
+          this.refreshReceiveUi()
         },
         onInterrupted: (meta: FileMeta, reason: string) => {
           this.host.transferStore.recordDiagnostic('TRN-RECV-INT', reason, meta.transferId).catch(() => {})
           this.host.markCurrentTransferState(meta.transferId, TransferState.Waiting, '连接中断，已保存断点')
+          this.refreshReceiveUi()
         },
         onTransferActivity: (active: boolean) => {
           this.host.updateBackgroundTransferActivity(active)
+        },
+        onLinkPing: (requesterDeviceId: string) => {
+          this.host.runOnUi(() => {
+            this.markPeerLinkAlive(requesterDeviceId)
+          })
         },
         onIncoming: async (meta: FileMeta) => {
           const secret = this.host.trustedSharedSecrets.get(meta.senderDeviceId ?? '') ?? ''
@@ -147,7 +212,8 @@ export class PadNetworkController {
           if (authenticated && this.host.autoReceiveTrustedEnabled) {
             this.host.runOnUi(() => {
               this.beginIncomingTransfer(meta)
-              this.host.statusText = `自动接收：${meta.fileName}`
+              this.host.statusText = `自动接收：${meta.sourceKind === 'folder' ?
+                (meta.sourceName ?? meta.fileName) : meta.fileName}`
             })
             return true
           }
@@ -282,6 +348,10 @@ export class PadNetworkController {
           this.host.deviceLastSeenAt.set(device.deviceId, Date.now())
           if (device.acknowledgedDeviceId === this.host.deviceId) {
             this.host.confirmedDeviceLastSeenAt.set(device.deviceId, Date.now())
+            logFlow('DISC-CONFIRMED', `deviceId=${device.deviceId}|ip=${device.ip}`)
+          } else if (this.host.isTrusted(device.deviceId) &&
+            this.host.identityMatches(device.deviceId, device.identityFingerprint)) {
+            this.confirmByTcpFallback(device)
           }
           const filtered = this.host.nearbyDevices.filter((item: DeviceInfo) => item.deviceId !== device.deviceId)
           filtered.push(device)
@@ -327,12 +397,23 @@ export class PadNetworkController {
   }
 
   startDevicePruning(): void {
+    // 页面每次回到前台都会走到这里。后台冻结时 setInterval 可能已被系统回收，
+    // 但 pruneTimer/linkProbeTimer 字段仍是旧句柄；如果继续「非空就返回」，
+    // 设备清理和连接保活都会永久停摆，手机端就会一直停在「已配对 · 点击重新连接」。
+    const resuming: boolean = this.host.pruneTimer !== undefined
     if (this.host.pruneTimer !== undefined) {
-      return
+      clearInterval(this.host.pruneTimer)
+      this.host.pruneTimer = undefined
     }
     this.host.pruneTimer = setInterval(() => {
       this.pruneStaleDevices()
     }, DEVICE_PRUNE_INTERVAL_MS)
+    if (resuming) {
+      // 回到前台：不信任旧定时器，重挂保活并立即补测。
+      this.resumeLinkKeepalive('page_visible')
+    } else {
+      this.startLinkKeepalive()
+    }
   }
 
   clearLifecycleTimers(): void {
@@ -340,6 +421,7 @@ export class PadNetworkController {
       clearInterval(this.host.pruneTimer)
       this.host.pruneTimer = undefined
     }
+    this.stopLinkKeepalive()
     if (this.host.pairingTimer !== undefined) {
       clearInterval(this.host.pairingTimer)
       this.host.pairingTimer = undefined
@@ -378,6 +460,8 @@ export class PadNetworkController {
           previousName === this.host.networkName && previousIp === this.host.localIp
         if (unchanged) {
           this.probeTrustedDevices()
+          // 地址没变不代表链路没抖过：强制补测一次，不在旧 in-flight 上干等。
+          this.runLinkProbes(true)
           return
         }
         this.host.statusText = '网络已变化，正在重新发现设备'
@@ -385,6 +469,8 @@ export class PadNetworkController {
         await this.stopDiscovery()
         await this.ensureReceiverAndDiscovery()
         this.probeTrustedDevices()
+        // 换网后旧连接全部失效，保活循环必须重挂并立刻重测。
+        this.resumeLinkKeepalive('network_changed')
       }
       apply().catch((err: Error) => {
         this.host.statusText = `网络服务恢复失败：${errorText(err)}`
@@ -436,6 +522,13 @@ export class PadNetworkController {
     this.host.nearbyDevices = []
     this.host.deviceLastSeenAt.clear()
     this.host.confirmedDeviceLastSeenAt.clear()
+    this.linkAliveAt.clear()
+    this.linkFailureStreak.clear()
+    this.linkProbeInFlight.clear()
+    this.linkProbeStartedAt.clear()
+    this.lastLinkProbeAttemptAt.clear()
+    this.lastLinkProbeRunAt = 0
+    this.lastPublishedAliveIds = []
     if (this.host.selectedDeviceId.length > 0) {
       this.host.selectedDeviceId = ''
     }
@@ -443,17 +536,21 @@ export class PadNetworkController {
 
   pruneStaleDevices(): void {
     const now = Date.now()
+    // 保活在线的设备即使 UDP 发现包全部丢失也必须保留：连接状态由 TCP 保活决定，
+    // 设备从列表里消失会让用户看到「刚刚还连着，突然就没了」。
     const fresh = this.host.nearbyDevices.filter((device: DeviceInfo) => {
+      if (this.isLinkAlive(device.deviceId)) return true
       return now - (this.host.deviceLastSeenAt.get(device.deviceId) ?? 0) < DEVICE_TTL_MS
     })
     const freshDeviceIds = fresh.map((device: DeviceInfo) => device.deviceId)
     this.host.deviceLastSeenAt.forEach((_lastSeenAt: number, deviceId: string) => {
-      if (freshDeviceIds.indexOf(deviceId) < 0) {
+      if (freshDeviceIds.indexOf(deviceId) < 0 && !this.isLinkAlive(deviceId)) {
         this.host.deviceLastSeenAt.delete(deviceId)
       }
     })
-    this.host.confirmedDeviceLastSeenAt.forEach((lastSeenAt: number, deviceId: string) => {
-      if (freshDeviceIds.indexOf(deviceId) < 0 || now - lastSeenAt >= DEVICE_TTL_MS) {
+    // confirmedDeviceLastSeenAt 不再承担 TTL 判定，降级只由保活失败计数触发。
+    this.host.confirmedDeviceLastSeenAt.forEach((_lastSeenAt: number, deviceId: string) => {
+      if (!this.isLinkAlive(deviceId)) {
         this.host.confirmedDeviceLastSeenAt.delete(deviceId)
       }
     })
@@ -486,9 +583,352 @@ export class PadNetworkController {
     this.resumeWaitingTransfers(device)
   }
 
+  /** UDP 回执丢失时，用应用层保活探测补确认；身份仍由已信任的广播指纹保证。 */
+  private confirmByTcpFallback(device: DeviceInfo): void {
+    const deviceId = device.deviceId
+    if (this.tcpProbeInFlight.get(deviceId) === true) return
+    const now = Date.now()
+    if (now - (this.lastTcpProbeAt.get(deviceId) ?? 0) < 10000) return
+    this.lastTcpProbeAt.set(deviceId, now)
+    this.tcpProbeInFlight.set(deviceId, true)
+    this.host.transferService.linkPing(device.ip, device.port, this.host.deviceId, deviceId,
+      LINK_PROBE_TIMEOUT_MS).then((reachable: boolean) => {
+      this.tcpProbeInFlight.delete(deviceId)
+      if (!reachable) return
+      this.host.runOnUi(() => {
+        if (this.isBidirectionallyAlive(deviceId)) return
+        this.markLinkAlive(device)
+        logFlow('DISC-LINK-FALLBACK-CONFIRMED', `deviceId=${deviceId}|ip=${device.ip}:${device.port}`)
+      })
+    }).catch((_err: Error) => {
+      this.tcpProbeInFlight.delete(deviceId)
+    })
+  }
+
   /** “已连接”要求对端明确确认本 Pad，不能仅凭收到一次广播判定。 */
   isBidirectionallyAlive(deviceId: string): boolean {
-    return Date.now() - (this.host.confirmedDeviceLastSeenAt.get(deviceId) ?? 0) < DEVICE_TTL_MS
+    return this.isLinkAlive(deviceId)
+  }
+
+  /**
+   * 连接状态唯一判据：TCP 保活是否在有效期内，且未达到连续失败阈值。
+   *
+   * 不再使用 confirmedDeviceLastSeenAt 的 TTL——那个时间戳只在收到 UDP 回执时刷新，
+   * 丢包就会直接翻转状态，与「对端是否真的可达」没有稳定关系。
+   */
+  private isLinkAlive(deviceId: string): boolean {
+    const aliveAt = this.linkAliveAt.get(deviceId) ?? 0
+    if (aliveAt === 0) return false
+    if (Date.now() - aliveAt >= LINK_ALIVE_TTL_MS) return false
+    return (this.linkFailureStreak.get(deviceId) ?? 0) < LINK_FAILURE_THRESHOLD
+  }
+
+  /** 保活成功：立即恢复在线、清空失败计数，并让设备回到已连接分组。 */
+  private markLinkAlive(device: DeviceInfo): void {
+    const deviceId = device.deviceId
+    const wasAlive = this.isLinkAlive(deviceId)
+    this.linkAliveAt.set(deviceId, Date.now())
+    this.linkFailureStreak.delete(deviceId)
+    this.host.confirmedDeviceLastSeenAt.set(deviceId, Date.now())
+    // 设备列表不能因为 UDP 丢包而把在线设备删掉；保活在线期间持续刷新它。
+    this.host.deviceLastSeenAt.set(deviceId, Date.now())
+    // 后台期间 UDP 广播可能全部丢失、设备被 TTL 清出附近列表；TCP 探测成功比广播更强，
+    // 这里把它补回列表，否则「在线」只存在于 linkAliveAt 里，界面仍显示「已配对 · 点击重新连接」。
+    if (!this.host.nearbyDevices.some((item: DeviceInfo) => item.deviceId === deviceId)) {
+      this.host.nearbyDevices = this.host.nearbyDevices.concat([device])
+      logFlow('LINK-REATTACH', `deviceId=${deviceId}|ip=${device.ip}:${device.port}`)
+    }
+    if (!wasAlive) {
+      logFlow('LINK-ALIVE', `deviceId=${deviceId}|ip=${device.ip}:${device.port}`)
+      this.host.nearbyDevices = this.host.nearbyDevices.slice()
+      this.host.statusText = `已连接：${device.deviceName}`
+      this.resumeWaitingTransfers(device)
+    }
+  }
+
+  /**
+   * 对端的 link_ping 打到本机监听端口：对端可达且 TCP 栈正常，据此刷新在线状态。
+   * 本机主动探测超时（高延迟 Wi-Fi、对端忙）时，这条入站证据能阻止状态反复翻转。
+   */
+  private markPeerLinkAlive(deviceId: string): void {
+    if (deviceId.length === 0) return
+    const known = this.host.nearbyDevices.find((item: DeviceInfo) => item.deviceId === deviceId)
+    if (known) {
+      this.markLinkAlive(known)
+      this.refreshLinkStateUiIfChanged()
+      return
+    }
+    // UDP 广播可能在后台全部丢失；入站 link_ping 是更强的在线证据，
+    // 用本机持久化记录把设备补回列表，避免界面仍显示「已配对 · 点击重新连接」。
+    const stored = this.host.persistedDevice(deviceId)
+    if (stored) {
+      logFlow('LINK-PEER-ALIVE', `deviceId=${deviceId}|known=persisted|ip=${stored.ip}:${stored.port}`)
+      this.markLinkAlive(stored)
+      this.refreshLinkStateUiIfChanged()
+      return
+    }
+    this.linkAliveAt.set(deviceId, Date.now())
+    this.linkFailureStreak.delete(deviceId)
+    this.host.confirmedDeviceLastSeenAt.set(deviceId, Date.now())
+    logFlow('LINK-PEER-ALIVE', `deviceId=${deviceId}|known=false|${this.linkDiagnosticSummary()}`)
+    this.refreshLinkStateUiIfChanged()
+  }
+
+  /** 保活失败：累计次数。达到阈值才真正降级，避免单次抖动翻转 UI。 */
+  private markLinkFailed(device: DeviceInfo, reason: string): void {
+    const deviceId = device.deviceId
+    const streak = (this.linkFailureStreak.get(deviceId) ?? 0) + 1
+    this.linkFailureStreak.set(deviceId, streak)
+    if (streak < LINK_FAILURE_THRESHOLD) {
+      logFlow('LINK-RETRY', `deviceId=${deviceId}|streak=${streak}|reason=${reason}|${this.linkDiagnosticSummary()}`)
+      return
+    }
+    if (this.linkAliveAt.get(deviceId) === undefined) return
+    logWarn('LINK-DOWN', `deviceId=${deviceId}|streak=${streak}|reason=${reason}|${this.linkDiagnosticSummary()}`)
+    this.linkAliveAt.delete(deviceId)
+    this.host.confirmedDeviceLastSeenAt.delete(deviceId)
+    this.host.nearbyDevices = this.host.nearbyDevices.slice()
+    this.host.statusText = `${device.deviceName} 连接已断开，正在自动重连`
+  }
+
+  /** 保活探测候选地址：当前发现地址优先，其后是本机记录的历史地址。 */
+  private linkProbeTargets(deviceId: string): Array<DeviceInfo> {
+    const result: Array<DeviceInfo> = []
+    const seen: Array<string> = []
+    const append = (device: DeviceInfo | undefined): void => {
+      if (!device || !device.ip || device.ip.length === 0 || seen.indexOf(device.ip) >= 0) return
+      if (device.ip === this.host.localIp) return
+      seen.push(device.ip)
+      result.push(device)
+    }
+    append(this.host.nearbyDevices.find((item: DeviceInfo) => item.deviceId === deviceId))
+    const stored = this.host.persistedDevice(deviceId)
+    if (stored) {
+      append(stored)
+      const history = stored.addressHistory ?? []
+      history.forEach((address: string) => {
+        if (seen.indexOf(address) >= 0 || address === this.host.localIp) return
+        seen.push(address)
+        result.push({
+          app: stored.app,
+          version: stored.version,
+          deviceName: stored.deviceName,
+          platform: stored.platform,
+          ip: address,
+          port: stored.port,
+          deviceId: stored.deviceId,
+          systemVersion: stored.systemVersion,
+          identityFingerprint: stored.identityFingerprint,
+        })
+      })
+    }
+    return result.slice(0, 6)
+  }
+
+  /** 独立定时器驱动的保活：不依赖任何 UDP 包是否到达。 */
+  private runLinkProbes(force: boolean = false): void {
+    const now: number = Date.now()
+    const previousRunAt: number = this.lastLinkProbeRunAt
+    let forceProbe: boolean = force
+    this.lastLinkProbeRunAt = now
+    // 定时器间隔明显拉长：应用刚从后台冻结/系统休眠里出来，先清残留再强制补测。
+    if (!forceProbe && previousRunAt > 0 && now - previousRunAt > LINK_PROBE_RESUME_GAP_MS) {
+      logWarn('LINK-RESUME-GAP', `gapMs=${now - previousRunAt}|${this.linkDiagnosticSummary()}`)
+      this.linkProbeInFlight.clear()
+      this.linkProbeStartedAt.clear()
+      forceProbe = true
+    }
+    // 接收服务是否就绪不影响「对端是否在线」：探测发往的是对端监听端口。
+    // 这里只以发现开关为准，避免接收服务恢复慢时把发送侧连接状态一起拖成离线。
+    if (!this.host.discoveryEnabled) {
+      this.refreshLinkStateUiIfChanged()
+      return
+    }
+    // 时间流逝不是 ArkUI 的观察依赖：先按 TTL 收敛一次在线集合，避免界面停在旧状态。
+    this.refreshLinkStateUiIfChanged()
+    this.host.trustedDeviceIds.forEach((deviceId: string) => {
+      if (this.linkProbeInFlight.get(deviceId) === true) {
+        const startedAt: number = this.linkProbeStartedAt.get(deviceId) ?? 0
+        const age: number = startedAt === 0 ? -1 : now - startedAt
+        // 冻结/销毁时 Promise 可能永远不回来；超过阈值就回收，否则该设备永不重测。
+        if (!forceProbe && age >= 0 && age < LINK_PROBE_STALE_MS) return
+        logWarn('LINK-INFLIGHT-RECLAIM',
+          `deviceId=${deviceId}|ageMs=${age}|force=${forceProbe}|${this.linkDiagnosticSummary()}`)
+        this.linkProbeInFlight.delete(deviceId)
+        this.linkProbeStartedAt.delete(deviceId)
+      }
+      const targets = this.linkProbeTargets(deviceId)
+      if (targets.length === 0) return
+      // 换网/关闭连接会 stopDiscovery 并清空在线状态；迟到的探测回调不能把旧链路写回来。
+      const generation: number = this.discoveryGeneration
+      this.linkProbeInFlight.set(deviceId, true)
+      this.linkProbeStartedAt.set(deviceId, now)
+      this.lastLinkProbeAttemptAt.set(deviceId, now)
+      this.probeLinkTargets(deviceId, targets, 0).then((reachable: DeviceInfo | undefined) => {
+        this.linkProbeInFlight.delete(deviceId)
+        this.linkProbeStartedAt.delete(deviceId)
+        if (generation !== this.discoveryGeneration) return
+        if (reachable) {
+          this.markLinkAlive(reachable)
+        } else {
+          this.markLinkFailed(targets[0], 'link_ping_unreachable')
+        }
+      }).catch((_err: Error) => {
+        this.linkProbeInFlight.delete(deviceId)
+        this.linkProbeStartedAt.delete(deviceId)
+      })
+    })
+  }
+
+  /** 逐个候选地址探测，返回真正应答的那台设备；全部失败返回 undefined。 */
+  private async probeLinkTargets(deviceId: string, targets: Array<DeviceInfo>,
+    index: number): Promise<DeviceInfo | undefined> {
+    if (index >= targets.length) return undefined
+    const target = targets[index]
+    const reachable = await this.host.transferService.linkPing(
+      target.ip, target.port, this.host.deviceId, deviceId, LINK_PROBE_TIMEOUT_MS)
+    if (reachable) {
+      // 换网后地址可能已变，用真正应答的地址更新设备记录。
+      if (this.host.nearbyDevices.some((item: DeviceInfo) => item.deviceId === deviceId)) {
+        const updated = this.host.nearbyDevices.map((item: DeviceInfo) => {
+          if (item.deviceId !== deviceId || item.ip === target.ip) return item
+          return {
+            app: item.app,
+            version: item.version,
+            deviceName: item.deviceName,
+            platform: item.platform,
+            ip: target.ip,
+            port: item.port,
+            deviceId: item.deviceId,
+            systemVersion: item.systemVersion,
+            networkName: item.networkName,
+            identityFingerprint: item.identityFingerprint,
+            acknowledgedDeviceId: item.acknowledgedDeviceId,
+            screenCastPort: item.screenCastPort,
+            screenCastProtocolVersion: item.screenCastProtocolVersion,
+            screenCastCapabilities: item.screenCastCapabilities,
+            transferCapabilities: item.transferCapabilities,
+            addressHistory: item.addressHistory,
+          }
+        })
+        this.host.nearbyDevices = updated
+      }
+      return target
+    }
+    return await this.probeLinkTargets(deviceId, targets, index + 1)
+  }
+
+  startLinkKeepalive(): void {
+    if (this.linkProbeTimer !== undefined) return
+    this.linkProbeTimer = setInterval(() => {
+      this.runLinkProbes()
+    }, LINK_PROBE_INTERVAL_MS)
+    // 立即探测一次：setInterval 首次触发要等满一个周期，冷启动会白等 5 秒才显示已连接。
+    this.runLinkProbes(true)
+  }
+
+  /**
+   * 回到前台 / 系统唤醒 / 网络恢复时强制重启保活。
+   *
+   * 不能只信 `linkProbeTimer !== undefined`：应用被冻结时定时器可能已被系统回收，
+   * 字段却仍是旧句柄；此时仅等待只会让 linkAliveAt 过期。这里先清掉所有残留
+   * in-flight 标记、重挂定时器并立即补测，保证恢复后一个探测周期内拿到真实结果。
+   */
+  resumeLinkKeepalive(reason: string): void {
+    const staleInFlight = this.linkProbeInFlight.size
+    this.linkProbeInFlight.clear()
+    this.linkProbeStartedAt.clear()
+    if (this.linkProbeTimer !== undefined) {
+      clearInterval(this.linkProbeTimer)
+      this.linkProbeTimer = undefined
+    }
+    this.lastLinkProbeRunAt = 0
+    this.linkProbeTimer = setInterval(() => {
+      this.runLinkProbes()
+    }, LINK_PROBE_INTERVAL_MS)
+    logFlow('LINK-RESUME', `reason=${reason}|staleInFlight=${staleInFlight}|${this.linkDiagnosticSummary()}`)
+    this.runLinkProbes(true)
+  }
+
+  stopLinkKeepalive(): void {
+    if (this.linkProbeTimer !== undefined) {
+      clearInterval(this.linkProbeTimer)
+      this.linkProbeTimer = undefined
+    }
+    this.linkProbeInFlight.clear()
+    this.linkProbeStartedAt.clear()
+    this.lastLinkProbeRunAt = 0
+  }
+
+  /**
+   * 时间流逝不是 ArkUI 的观察依赖：linkAliveAt 到期本身不会触发重绘，
+   * 界面可能停在旧的「已连接」。每次保活 tick 比对在线集合，变化时再整体赋值。
+   */
+  private refreshLinkStateUiIfChanged(): void {
+    const aliveIds: Array<string> = []
+    this.host.trustedDeviceIds.forEach((deviceId: string) => {
+      if (this.isLinkAlive(deviceId)) aliveIds.push(deviceId)
+    })
+    const previous: Array<string> = this.lastPublishedAliveIds
+    let changed: boolean = aliveIds.length !== previous.length
+    if (!changed) {
+      for (let index = 0; index < aliveIds.length; index += 1) {
+        if (previous.indexOf(aliveIds[index]) < 0) {
+          changed = true
+          break
+        }
+      }
+    }
+    if (!changed) return
+    // 选中设备刚掉线时同步一次状态文案，避免顶部还写着「已连接」。
+    const selectedDeviceId: string = this.host.selectedDeviceId
+    if (selectedDeviceId.length > 0 && previous.indexOf(selectedDeviceId) >= 0 &&
+      aliveIds.indexOf(selectedDeviceId) < 0) {
+      this.host.statusText = '连接已断开，正在自动重连'
+    }
+    this.lastPublishedAliveIds = aliveIds
+    logFlow('LINK-STATE-SYNC', `alive=${aliveIds.length}|${this.linkDiagnosticSummary()}`)
+    // 整体赋值固定触发一次 ArkUI 重算 connectedDevices / freshDevices。
+    this.host.nearbyDevices = this.host.nearbyDevices.slice()
+  }
+
+  /** LINK-* 诊断：把定时器、in-flight、失败计数、在线时长压成一行，便于复现长期静默问题。 */
+  private linkDiagnosticSummary(): string {
+    const now: number = Date.now()
+    const inFlight: Array<string> = []
+    this.linkProbeInFlight.forEach((value: boolean, deviceId: string) => {
+      if (!value) return
+      const startedAt: number = this.linkProbeStartedAt.get(deviceId) ?? 0
+      inFlight.push(`${deviceId}:${startedAt === 0 ? -1 : now - startedAt}`)
+    })
+    const streaks: Array<string> = []
+    this.linkFailureStreak.forEach((streak: number, deviceId: string) => {
+      if (streak <= 0) return
+      streaks.push(`${deviceId}:${streak}`)
+    })
+    const alive: Array<string> = []
+    this.linkAliveAt.forEach((aliveAt: number, deviceId: string) => {
+      alive.push(`${deviceId}:${now - aliveAt}`)
+    })
+    const lastProbe: Array<string> = []
+    this.lastLinkProbeAttemptAt.forEach((attemptAt: number, deviceId: string) => {
+      lastProbe.push(`${deviceId}:${now - attemptAt}`)
+    })
+    const timerState: string = this.linkProbeTimer !== undefined ? 'on' : 'off'
+    const lastRunAgo: number = this.lastLinkProbeRunAt === 0 ? -1 : now - this.lastLinkProbeRunAt
+    return `timer=${timerState}|lastRunAgoMs=${lastRunAgo}|inFlight=[${inFlight.join(',')}]` +
+      `|lastProbe=[${lastProbe.join(',')}]|streak=[${streaks.join(',')}]|aliveAge=[${alive.join(',')}]`
+  }
+
+  /** 设备被移除或解除配对时，保活状态必须一并清除，否则会继续探测已不存在的信任关系。 */
+  forgetLinkState(deviceId: string): void {
+    this.linkAliveAt.delete(deviceId)
+    this.linkFailureStreak.delete(deviceId)
+    this.linkProbeInFlight.delete(deviceId)
+    this.linkProbeStartedAt.delete(deviceId)
+    this.lastLinkProbeAttemptAt.delete(deviceId)
+    this.tcpProbeInFlight.delete(deviceId)
+    this.lastTcpProbeAt.delete(deviceId)
   }
 
   // MARK: 配对与传输目标选择
@@ -534,6 +974,9 @@ export class PadNetworkController {
             this.host.completeTransfer(item.id, false, '源文件不可用，请重新选择文件发送')
           } else {
             this.host.markCurrentTransferState(item.id, TransferState.Waiting, '网络仍未恢复，稍后自动重试')
+            // 续传在真正发出前就失败时不会触发 onWaiting，必须在这里重新排期，
+            // 否则一次失败就会让任务永久停在等待重连。
+            this.host.scheduleWaitingTransferRetry(item.id)
           }
         })
       })
@@ -544,9 +987,22 @@ export class PadNetworkController {
     if (!this.host.archiveService.sourceExists(item.stagingPath)) {
       throw new Error('Persistent staging source is missing')
     }
-    const source = this.host.archiveService.restore(item.stagingPath ?? '', item.localPath, item.fileName,
-      item.fileSize, item.fileType, item.sourceSize, item.sourceFileCount)
-    await this.host.sendPreparedSource(source, device, item.id, item.groupId)
+    const stagingPath = item.stagingPath ?? ''
+    // 续传重建清单（旧协议可能仍要全量哈希）与再次发送同样需要后台保护，
+    // 否则用户切走应用后会被冻结，续传停在中途。
+    this.host.updateBackgroundTransferActivity(true)
+    try {
+      // 目录树源的暂存内容是目录，必须重建 tree manifest；
+      // 用旧的单文件 restore 会把目录当成普通文件发送，续传必然失败。
+      const source = this.host.archiveService.isDirectory(stagingPath) ?
+        await this.host.archiveService.restoreTree(stagingPath, item.localPath, item.fileName, item.id,
+          this.host.isTrusted(device.deviceId) && supportsStreamingTree(device)) :
+        this.host.archiveService.restore(stagingPath, item.localPath, item.fileName,
+          item.fileSize, item.fileType, item.sourceSize, item.sourceFileCount)
+      await this.host.sendPreparedSource(source, device, item.id, item.groupId)
+    } finally {
+      this.host.updateBackgroundTransferActivity(false)
+    }
   }
 
   beginPairing(device: DeviceInfo): void {

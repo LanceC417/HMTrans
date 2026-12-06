@@ -24,7 +24,7 @@ import {
   PrivacyConsentOverlay,
 } from '../components/AppOverlays'
 import { ArchiveService, SendableSource } from '../services/ArchiveService'
-import { BackgroundTransferService } from '../services/BackgroundTransferService'
+import { BackgroundTransferService, BackgroundTransferTaskInfo } from '../services/BackgroundTransferService'
 import { StagingStorageService } from '../services/StagingStorageService'
 import { DiscoveryService } from '../services/DiscoveryService'
 import { TcpTransferService } from '../services/TcpTransferService'
@@ -163,6 +163,8 @@ struct Index {
   discoveryService?: DiscoveryService
   private controllersInitialized: boolean = false
   private bootstrapInFlight: boolean = false
+  /** 后台保活/通知同步失败时只提示一次，避免每秒进度都刷新同一条错误。 */
+  private lastBackgroundSyncError: string = ''
   private pageActive: boolean = false
   private pendingUiTasks: Array<PendingUiTask> = []
   private privacyAccepted: boolean = false
@@ -519,9 +521,16 @@ struct Index {
       return
     }
     this.historyTransfers = this.historyTransfers.filter((row: TransferListItem) => row.id !== item.id)
-    const resumed = item.copyWith(item.progress, '用户重试，正在协商断点', TransferState.Waiting, nowText())
-    this.currentTransfers = [resumed].concat(this.currentTransfers.filter((row: TransferListItem) => row.id !== item.id))
-    this.persistTransferState(true); this.resumeWaitingTransfers(matches[0])
+    // 重试是同一任务回到进行中：原地改字段，保持 Repeat 绑定的对象身份稳定。
+    item.state = TransferState.Waiting
+    item.detail = '用户重试，正在协商断点'
+    item.timeText = nowText()
+    item.updatedAt = Date.now()
+    this.currentTransfers = [item].concat(this.currentTransfers.filter((row: TransferListItem) => row.id !== item.id))
+    this.persistTransferState(true)
+    // 历史任务回到「等待重连」也要立刻纳入后台保活与通知卡片。
+    this.syncBackgroundTransferState(true)
+    this.resumeWaitingTransfers(matches[0])
   }
 
   private confirmClearHistoryPeer(deviceKey: string, peerName: string): void {
@@ -697,6 +706,8 @@ struct Index {
       return false
     }
     await this.restoreTransferState(context)
+    // 恢复出来的任务（活动态会被降级成等待重连）也要重新申请后台保活并重建进度卡片。
+    this.syncBackgroundTransferState(true)
     // 七天过期清理会跳过所有从本地状态恢复、仍可续传的任务。
     this.stagingStorageService.pruneExpired(
       `${context.filesDir}/HMTrans/Staging`,
@@ -843,7 +854,13 @@ struct Index {
         restoredCurrent.push(item)
       })
       this.currentTransfers = restoredCurrent
-      this.historyTransfers = unavailableHistory.concat(snapshot.history)
+      // 历史列表按任务 ID 去重：重复键会让 Repeat 渲染出多条相同记录。
+      const seenHistoryIds: Array<string> = []
+      this.historyTransfers = unavailableHistory.concat(snapshot.history).filter((item: TransferListItem) => {
+        if (seenHistoryIds.indexOf(item.id) >= 0) return false
+        seenHistoryIds.push(item.id)
+        return true
+      })
       this.persistTransferState(true)
     } catch (err) {
       this.statusText = `传输记录恢复失败：${errorText(err)}`
@@ -1043,6 +1060,7 @@ struct Index {
     this.persistedDevices = this.persistedDevices.filter((row: DeviceInfo) => row.deviceId !== deviceId)
     this.selectedDeviceIds = this.selectedDeviceIds.filter((id: string) => id !== deviceId)
     this.confirmedDeviceLastSeenAt.delete(deviceId)
+    this.network().forgetLinkState(deviceId)
     if (this.selectedDeviceId === deviceId) this.selectedDeviceId = ''
     const device = this.nearbyDevices.find((row: DeviceInfo) => row.deviceId === deviceId)
     if (device && this.targetIp === device.ip) {
@@ -1135,6 +1153,7 @@ struct Index {
     this.pendingUiTasks.push({ operation, enqueuedAt, attempts })
   }
 
+  /** 遗留入口：投屏与续传准备通过 begin/end 引用计数手动持有连续任务。 */
   updateBackgroundTransferActivity(active: boolean): void {
     const context = this.abilityContext()
     if (active) {
@@ -1145,6 +1164,49 @@ struct Index {
       })
     } else {
       this.backgroundTransferService.end(context).catch(() => {})
+    }
+  }
+
+  /**
+   * 把当前进行中的任务同步给后台服务：连续任务保活与进度通知卡片都由任务状态驱动。
+   * 只有准备中/传输中/校验中/等待重连参与保活；暂停、完成、失败、取消不占用后台。
+   * force 用于启动恢复、任务终态等必须立即刷新的场景。
+   */
+  syncBackgroundTransferState(force: boolean = false): void {
+    const context = this.tryAbilityContext()
+    if (!context) return
+    const tasks: Array<BackgroundTransferTaskInfo> = []
+    this.currentTransfers.forEach((item: TransferListItem) => {
+      if (item.state !== TransferState.Preparing && item.state !== TransferState.Active &&
+        item.state !== TransferState.Verifying && item.state !== TransferState.Waiting) {
+        return
+      }
+      tasks.push({
+        id: item.id,
+        fileName: item.fileName,
+        peerName: item.peerName,
+        direction: item.direction,
+        state: item.state,
+        progress: item.progress,
+        fileSize: item.fileSize,
+      })
+    })
+    this.backgroundTransferService.syncTransferTasks(context, tasks, force).catch((err: Error) => {
+      const message = errorText(err)
+      if (message === this.lastBackgroundSyncError) return
+      this.lastBackgroundSyncError = message
+      this.runOnUi(() => {
+        this.statusText = message
+      })
+    })
+  }
+
+  /** 页面生命周期边界上取不到 UIAbilityContext 时静默跳过，后台同步不能打断传输回调。 */
+  private tryAbilityContext(): common.UIAbilityContext | undefined {
+    try {
+      return this.abilityContext()
+    } catch (_) {
+      return undefined
     }
   }
 
@@ -1185,6 +1247,10 @@ struct Index {
     this.network().resumeWaitingTransfers(device)
   }
 
+  scheduleWaitingTransferRetry(id: string): void {
+    this.transfers().rescheduleWaitingTransfer(id)
+  }
+
   @Computed
   get selectedDevice(): DeviceInfo | undefined {
     const matched = this.connectedDevices.filter((device: DeviceInfo) => device.deviceId === this.selectedDeviceId)
@@ -1195,6 +1261,8 @@ struct Index {
   get freshDevices(): Array<DeviceInfo> {
     const now = Date.now()
     return this.nearbyDevices.filter((device: DeviceInfo) => {
+      // 保活在线的设备不参与 UDP TTL 判定，否则发现包一丢设备就会从列表消失。
+      if (this.network().isBidirectionallyAlive(device.deviceId)) return true
       return now - (this.deviceLastSeenAt.get(device.deviceId) ?? 0) < DEVICE_TTL_MS
     })
   }

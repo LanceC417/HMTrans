@@ -1,4 +1,6 @@
 import { TransferDirection, TransferListItem, TransferState } from '../models/TransferListItem'
+import { compareCurrentItems, compareHistoryItems, displayTransferDetail, fileKindLabel, fileKindOf,
+  fileKindResource, progressPercent, transferDirectionArrow } from '../common/Formatters'
 
 /** 统一展示当前任务与历史记录，任务变更交由上层处理。 */
 @ComponentV2
@@ -111,21 +113,34 @@ export struct TransferHistoryPage {
       } else {
         this.DeviceGroupHeader(deviceKey)
       }
-      List({ space: 0 }) {
-        Repeat<TransferListItem>(this.itemsForGroup(deviceKey))
-          .each((item) => { this.HistoryListItem(item.item) })
-          .key((item: TransferListItem) => item.id)
+      // 进行中任务单独成卡片：与历史列表用底色、边框和间距明确分开，不再和下面的历史行粘连。
+      if (this.currentItemsForGroup(deviceKey).length > 0) {
+        Column({ space: 8 }) {
+          Text(`进行中 ${this.currentItemsForGroup(deviceKey).length}`)
+            .fontSize(11).fontWeight(FontWeight.Bold).fontColor($r('app.color.accent'))
+            .width('100%')
+          Repeat<TransferListItem>(this.currentItemsForGroup(deviceKey))
+            .each((item) => { this.CurrentTaskCard(item.item) })
+            .key((item: TransferListItem) => item.id)
+        }.width('100%')
       }
-      .width('100%').height('auto')
-      // 分组 List 与内容等高，只负责 ListItem 的左滑删除，不应抢占外层页面的纵向滚动。
-      // 两个方向都让父 Scroll 优先消费手势，避免手指落在历史条目上时内层 List 原地回弹。
-      .nestedScroll({
-        scrollForward: NestedScrollMode.PARENT_FIRST,
-        scrollBackward: NestedScrollMode.PARENT_FIRST,
-      })
-      .edgeEffect(EdgeEffect.None, { alwaysEnabled: false })
-      .scrollBar(BarState.Off).backgroundColor($r('app.color.surface_primary'))
-      .borderRadius(14).border({ width: 1, color: $r('app.color.border_subtle') }).clip(true)
+      if (this.historyItemsInGroup(deviceKey).length > 0) {
+        List({ space: 0 }) {
+            Repeat<TransferListItem>(this.historyItemsInGroup(deviceKey))
+              .each((item) => { this.HistoryListItem(item.item) })
+              .key((item: TransferListItem) => item.id)
+        }
+        .width('100%').height('auto')
+        // 分组 List 与内容等高，只负责 ListItem 的左滑删除，不应抢占外层页面的纵向滚动。
+        // 两个方向都让父 Scroll 优先消费手势，避免手指落在历史条目上时内层 List 原地回弹。
+        .nestedScroll({
+          scrollForward: NestedScrollMode.PARENT_FIRST,
+          scrollBackward: NestedScrollMode.PARENT_FIRST,
+        })
+        .edgeEffect(EdgeEffect.None, { alwaysEnabled: false })
+        .scrollBar(BarState.Off).backgroundColor($r('app.color.surface_primary'))
+        .borderRadius(14).border({ width: 1, color: $r('app.color.border_subtle') }).clip(true)
+      }
     }
     .width('100%').padding(14).backgroundColor($r('app.color.surface_primary'))
     .borderRadius(18).border({ width: 1, color: $r('app.color.border_subtle') })
@@ -183,11 +198,7 @@ export struct TransferHistoryPage {
       ListItem() {
         this.HistoryRow(item)
       }
-      .onClick(() => { if (!this.isCurrent(item)) this.onToggleSelection(item.id) })
-    } else if (this.isCurrent(item)) {
-      ListItem() {
-        this.HistoryRow(item)
-      }
+      .onClick(() => this.onToggleSelection(item.id))
     } else {
       ListItem() {
         this.HistoryRow(item)
@@ -218,39 +229,157 @@ export struct TransferHistoryPage {
     .accessibilityText(`删除 ${item.fileName} 的传输记录`)
   }
 
+  /**
+   * 文件类型图标：与 Mac 端历史行完全同源 —— 同一份 SVG、30×30 图形。
+   * 新图标自带彩色圆角底与内边距，因此不再叠加 42×42 的底色块，只保留等宽占位。
+   * 方向不再用第二个图标表达，只在副标题里放小箭头。
+   */
+  @Builder
+  private KindBadge(item: TransferListItem) {
+    Stack() {
+      Image(fileKindResource(fileKindOf(item.fileName, item.fileType)))
+        .width(30).height(30)
+    }
+    .width(42).height(42)
+    .accessibilityText(fileKindLabel(fileKindOf(item.fileName, item.fileType)))
+  }
+
+  /**
+   * 方向标识沿用 Mac 的“箭头 + 文字”层级：小箭头在前、方向文字在后，
+   * 不再使用带文件边框的方向图标，避免和左侧类型图标重复成两套图形语义。
+   */
+  @Builder
+  private DirectionLabel(item: TransferListItem) {
+    Row({ space: 4 }) {
+      Text(transferDirectionArrow(item.direction))
+        .fontSize(this.compactLayout ? 13 : 11).fontWeight(FontWeight.Bold)
+        .fontColor($r('app.color.text_secondary'))
+      Text(item.direction).fontSize(this.compactLayout ? 12 : 10).fontWeight(FontWeight.Medium)
+        .fontColor($r('app.color.text_secondary'))
+    }
+  }
+
+  /**
+   * 当前任务的进度条：轨道常亮，0% 时也能看到进度条本身；历史行不再显示进度。
+   * 进度条独占一行并占满整行宽度（与 Mac 端一致），避免被图标与按钮挤压。
+   */
+  @Builder
+  private TransferProgress(item: TransferListItem) {
+    Progress({ value: progressPercent(item.progress), total: 100, type: ProgressType.Linear })
+      .width('100%').height(4)
+      .color($r('app.color.accent'))
+      .backgroundColor($r('app.color.control_track'))
+      .accessibilityText(`传输进度 ${Math.round(progressPercent(item.progress))}%`)
+  }
+
+  /**
+   * 图标按钮：与 Mac 的 pause/play.fill + xmark 完全一致的语义，44×44 圆角，
+   * compact 与平板都用图标，不再用会挤压布局的文字按钮。
+   */
+  @Builder
+  private PauseButton(item: TransferListItem) {
+    Button({ type: ButtonType.Normal, stateEffect: true }) {
+      if (item.state === TransferState.Paused || item.state === TransferState.Waiting) {
+        SymbolGlyph($r('sys.symbol.play_fill')).fontSize(18)
+          .fontColor([$r('app.color.accent_strong')])
+      } else {
+        SymbolGlyph($r('sys.symbol.pause')).fontSize(18)
+          .fontColor([$r('app.color.accent_strong')])
+      }
+    }
+    .width(44).height(44).padding(0).borderRadius(14)
+    .backgroundColor($r('app.color.accent_soft_surface'))
+    .onClick(() => this.onTogglePause(item))
+    .accessibilityText(`${this.pauseActionLabel(item)} ${item.fileName}`)
+    .accessibilityDescription(`${item.fileName}，${this.pauseActionLabel(item)}`)
+  }
+
+  @Builder
+  private CancelButton(item: TransferListItem) {
+    Button({ type: ButtonType.Normal, stateEffect: true }) {
+      SymbolGlyph($r('sys.symbol.xmark')).fontSize(18)
+        .fontColor([$r('app.color.danger')])
+    }
+    .width(44).height(44).padding(0).borderRadius(14)
+    .backgroundColor($r('app.color.danger_surface'))
+    .onClick(() => this.onCancel(item))
+    .accessibilityText(`取消 ${item.fileName}`)
+    .accessibilityDescription(`取消 ${item.fileName}`)
+  }
+
+  /**
+   * 当前任务卡片：浅色卡片底 + 边框 + 与历史列表的间距，和下面的历史行明确分开；
+   * 图标按钮与文件名同行，进度条独占整行，窄屏也不会被按钮挤掉。
+   */
+  @Builder
+  private CurrentTaskCard(item: TransferListItem) {
+    Column({ space: 10 }) {
+      Row({ space: 12 }) {
+        this.KindBadge(item)
+        Column({ space: 4 }) {
+          Row({ space: 8 }) {
+            Text(item.fileName).fontSize(this.compactLayout ? 14 : 13).fontWeight(FontWeight.Bold)
+              .fontColor($r('app.color.text_primary')).maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+            Text(this.stateLabel(item)).fontSize(this.compactLayout ? 11 : 10).fontWeight(FontWeight.Bold)
+              .fontColor($r('app.color.accent'))
+          }.width('100%')
+          Row({ space: 6 }) {
+            this.DirectionLabel(item)
+            Text(item.detail).fontSize(this.compactLayout ? 11 : 10)
+              .fontColor($r('app.color.text_secondary')).maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+            Text(item.timeText).fontSize(this.compactLayout ? 11 : 10)
+              .fontColor($r('app.color.text_secondary'))
+          }.width('100%')
+        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+        this.PauseButton(item)
+        this.CancelButton(item)
+      }.width('100%')
+      this.TransferProgress(item)
+    }
+    .width('100%').padding(12)
+    .backgroundColor($r('app.color.accent_surface'))
+    .borderRadius(16)
+    .border({ width: 1, color: $r('app.color.state_paired_border') })
+  }
+
+  /** 历史行只承载已结束记录：不显示进度条与操作按钮，完成明细独占一行。 */
   @Builder
   private HistoryRow(item: TransferListItem) {
     if (item.state === TransferState.Failed) {
       this.FailedHistoryRow(item)
     } else {
-      Row({ space: 12 }) {
-        if (this.selectionMode) {
-          this.SelectionCheckbox(item)
-        }
-        Text(item.fileType.length > 0 ? item.fileType : 'FILE')
-          .fontSize(this.compactLayout ? 10 : 9).fontWeight(FontWeight.Bold)
-          .fontColor($r('app.color.accent_strong')).width(42).height(42).textAlign(TextAlign.Center)
-          .backgroundColor($r('app.color.accent_surface')).borderRadius(11)
-        Column({ space: 4 }) {
-          Text(item.fileName).fontSize(this.compactLayout ? 15 : 13).fontWeight(FontWeight.Bold)
-            .fontColor($r('app.color.text_primary')).maxLines(1)
-          Text(`${item.direction} · ${item.timeText} · ${item.detail}`)
-            .fontSize(this.compactLayout ? 12 : 10).fontColor($r('app.color.text_secondary')).maxLines(1)
-        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-        Text(this.stateLabel(item)).fontSize(this.compactLayout ? 11 : 10).fontWeight(FontWeight.Bold)
-          .fontColor(item.state === TransferState.Done ? $r('app.color.success') : $r('app.color.accent'))
-        if (this.isCurrent(item)) {
-          Button(item.state === TransferState.Paused || item.state === TransferState.Waiting ? '继续' : '暂停')
-            .height(36).padding({ left: 14, right: 14 }).fontSize(this.compactLayout ? 12 : 10)
-            .fontColor($r('app.color.accent_strong'))
-            .backgroundColor($r('app.color.accent_soft_surface')).borderRadius(18).onClick(() => this.onTogglePause(item))
-            .accessibilityDescription(`${item.fileName}，${item.state}`)
-          Button('取消')
-            .height(36).padding({ left: 14, right: 14 }).fontSize(this.compactLayout ? 12 : 10)
-            .fontColor($r('app.color.danger'))
-            .backgroundColor($r('app.color.danger_surface')).borderRadius(18).onClick(() => this.onCancel(item))
-        }
-      }.width('100%').height(68).padding({ left: 14, right: 14 })
+      Column({ space: 8 }) {
+        // 标题行：类型图标 + 文件名/状态 + 方向/时间副标题（与 Mac 历史行同构）。
+        Row({ space: 12 }) {
+          if (this.selectionMode) {
+            this.SelectionCheckbox(item)
+          }
+          this.KindBadge(item)
+          Column({ space: 4 }) {
+            Row({ space: 8 }) {
+              Text(item.fileName).fontSize(this.compactLayout ? 15 : 13).fontWeight(FontWeight.Bold)
+                .fontColor($r('app.color.text_primary')).maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+              Text(this.stateLabel(item)).fontSize(this.compactLayout ? 11 : 10).fontWeight(FontWeight.Bold)
+                .fontColor(item.state === TransferState.Done ? $r('app.color.success') : $r('app.color.accent'))
+            }.width('100%')
+            Row({ space: 6 }) {
+              this.DirectionLabel(item)
+              Text(item.timeText)
+                .fontSize(this.compactLayout ? 12 : 10).fontColor($r('app.color.text_secondary'))
+            }.width('100%')
+          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+        }.width('100%')
+        // 完成明细独占一行并与文字列对齐：大小、类型、平均速度、耗时在窄屏上也能看全。
+        Text(this.displayDetail(item))
+          .fontSize(this.compactLayout ? 12 : 10).fontColor($r('app.color.text_secondary'))
+          .width('100%').padding({ left: this.selectionMode ? 88 : 54 })
+          .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .width('100%')
+      .padding({ left: 14, right: 14, top: 10, bottom: 10 })
       .backgroundColor(this.selectionMode && this.isSelected(item.id) ?
         $r('app.color.accent_soft_surface') : Color.Transparent)
     }
@@ -263,23 +392,28 @@ export struct TransferHistoryPage {
         if (this.selectionMode) {
           this.SelectionCheckbox(item)
         }
-        Text(item.fileType.length > 0 ? item.fileType : 'FILE')
-          .fontSize(this.compactLayout ? 10 : 9).fontWeight(FontWeight.Bold)
-          .fontColor($r('app.color.accent_strong')).width(42).height(42).textAlign(TextAlign.Center)
-          .backgroundColor($r('app.color.accent_surface')).borderRadius(11)
+        this.KindBadge(item)
         Text(item.fileName).fontSize(this.compactLayout ? 15 : 13).fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.text_primary')).layoutWeight(1).maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
         Text(this.stateLabel(item)).fontSize(this.compactLayout ? 11 : 10).fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.danger'))
       }.width('100%')
-      Text(`${item.direction} · ${item.timeText}`)
-        .fontSize(this.compactLayout ? 11 : 10).fontColor($r('app.color.text_secondary'))
-        .padding({ left: this.selectionMode ? 76 : 54 })
-      Text(item.detail).fontSize(this.compactLayout ? 12 : 10).fontColor($r('app.color.danger'))
-        .width('100%').padding({ left: this.selectionMode ? 76 : 54 })
+      Row({ space: 6 }) {
+        this.DirectionLabel(item)
+        Text(item.timeText)
+          .fontSize(this.compactLayout ? 11 : 10).fontColor($r('app.color.text_secondary'))
+      }
+      .width('100%')
+      .justifyContent(FlexAlign.Start)
+      // 与文字列对齐：未多选时让开类型图标（42 + 12），多选时再让开勾选框（22 + 12）。
+      .padding({ left: this.selectionMode ? 88 : 54 })
+      Text(this.displayDetail(item)).fontSize(this.compactLayout ? 12 : 10).fontColor($r('app.color.danger'))
+        .width('100%').padding({ left: this.selectionMode ? 88 : 54 })
+        .maxLines(3)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
         .copyOption(CopyOptions.LocalDevice)
-        .accessibilityText(item.detail)
+        .accessibilityText(this.displayDetail(item))
     }.width('100%').padding({ left: 14, right: 14, top: 13, bottom: 13 })
     .backgroundColor(this.selectionMode && this.isSelected(item.id) ?
       $r('app.color.accent_soft_surface') : Color.Transparent)
@@ -295,18 +429,15 @@ export struct TransferHistoryPage {
     .width(22).height(22).borderRadius(11)
     .backgroundColor(this.isSelected(item.id) ? $r('app.color.accent_strong') : Color.Transparent)
     .border({ width: this.isSelected(item.id) ? 0 : 1.5, color: $r('app.color.divider') })
-    // 进行中的任务只能暂停或取消，不进入批量删除的范围。
-    .opacity(this.isCurrent(item) ? 0.25 : 1)
   }
 
   private isSelected(id: string): boolean {
     return this.selectedIds.indexOf(id) >= 0
   }
 
-  /** 分组里可被批量删除的记录：进行中的任务不算。 */
+  /** 分组里可被批量删除的记录：只包含当前筛选下的历史记录，进行中任务不参与。 */
   private selectableIdsForGroup(deviceKey: string): Array<string> {
-    return this.itemsForGroup(deviceKey).filter((row: TransferListItem) => !this.isCurrent(row))
-      .map((row: TransferListItem) => row.id)
+    return this.historyItemsInGroup(deviceKey).map((row: TransferListItem) => row.id)
   }
 
   private isGroupFullySelected(deviceKey: string): boolean {
@@ -333,37 +464,86 @@ export struct TransferHistoryPage {
     }
   }
 
+  /** 暂停/继续按钮文案：与 Mac 端 play.fill/pause.fill 的语义一致。 */
+  private pauseActionLabel(item: TransferListItem): string {
+    return item.state === TransferState.Paused || item.state === TransferState.Waiting ? '继续' : '暂停'
+  }
+
   private stateLabel(item: TransferListItem): string {
     if (item.direction === TransferDirection.Sending &&
       (item.state === TransferState.Failed || item.state === TransferState.Cancelled)) {
       return `${item.state} · 点按重试`
     }
+    // 准备和校验阶段本身就有明确状态，不再叠加无信息的补充说明。
+    if (item.state === TransferState.Preparing || item.state === TransferState.Verifying) {
+      return item.state
+    }
     return item.state
   }
 
-  private filteredItems(): Array<TransferListItem> {
-    if (this.historyFilter === 'current') return this.currentTransfers
-    if (this.historyFilter === 'done') return this.historyTransfers.filter((item) => item.state === TransferState.Done)
-    if (this.historyFilter === 'failed') return this.historyTransfers.filter((item) => item.state === TransferState.Failed)
-    if (this.historyFilter === 'cancelled') {
-      return this.historyTransfers.filter((item) => item.state === TransferState.Cancelled)
-    }
-    return this.currentTransfers.concat(this.historyTransfers)
+  /** 历史行明细：收敛旧版本持久化的冗长完成文案，并给已完成记录补齐耗时。 */
+  private displayDetail(item: TransferListItem): string {
+    return displayTransferDetail(item)
   }
 
+  /**
+   * 当前筛选下的进行中任务。排序只用「最近进展时间 + 发起时间 + id」，
+   * 不参与历史记录的顺序，也不会因为历史后台回填而重排。
+   */
+  private visibleCurrentItems(): Array<TransferListItem> {
+    if (this.historyFilter !== 'all' && this.historyFilter !== 'current') {
+      return []
+    }
+    return this.currentTransfers.slice().sort(compareCurrentItems)
+  }
+
+  /**
+   * 当前筛选下的已结束记录。排序键是**固定完成时刻**（TransferStateService 进入终态时写一次），
+   * 次级键为发起时间与任务 id，因此同一份历史在任意次后台刷新/重渲染下顺序完全一致。
+   */
+  private visibleHistoryItems(): Array<TransferListItem> {
+    if (this.historyFilter === 'current') {
+      return []
+    }
+    let rows: Array<TransferListItem> = this.historyTransfers
+    if (this.historyFilter === 'done') {
+      rows = rows.filter((item: TransferListItem) => item.state === TransferState.Done)
+    } else if (this.historyFilter === 'failed') {
+      rows = rows.filter((item: TransferListItem) => item.state === TransferState.Failed)
+    } else if (this.historyFilter === 'cancelled') {
+      rows = rows.filter((item: TransferListItem) => item.state === TransferState.Cancelled)
+    }
+    return rows.slice().sort(compareHistoryItems)
+  }
+
+  private currentItemsForGroup(deviceKey: string): Array<TransferListItem> {
+    return this.visibleCurrentItems().filter((item: TransferListItem) => this.deviceKey(item) === deviceKey)
+  }
+
+  private historyItemsInGroup(deviceKey: string): Array<TransferListItem> {
+    return this.visibleHistoryItems().filter((item: TransferListItem) => this.deviceKey(item) === deviceKey)
+  }
+
+  /** 页面内计数/名称用的合并视图：进行中在前，历史在后，顺序已经确定。 */
+  private itemsForGroup(deviceKey: string): Array<TransferListItem> {
+    return this.currentItemsForGroup(deviceKey).concat(this.historyItemsInGroup(deviceKey))
+  }
+
+  /**
+   * 分组顺序也是确定性的：先出现进行中任务的设备组，再按历史记录（已完成时间倒序）出现的顺序。
+   * 不再用「组内第一条的 updatedAt」做二次动态排序，避免后台刷新引起整组跳动。
+   */
   private filteredGroupKeys(): Array<string> {
     const keys: Array<string> = []
-    this.filteredItems().forEach((item) => {
+    this.visibleCurrentItems().forEach((item: TransferListItem) => {
       const key = this.deviceKey(item)
       if (keys.indexOf(key) < 0) keys.push(key)
     })
-    return keys.sort((left, right) => (this.itemsForGroup(right)[0]?.updatedAt ?? 0) -
-      (this.itemsForGroup(left)[0]?.updatedAt ?? 0))
-  }
-
-  private itemsForGroup(deviceKey: string): Array<TransferListItem> {
-    return this.filteredItems().filter((item) => this.deviceKey(item) === deviceKey)
-      .sort((left, right) => right.updatedAt - left.updatedAt)
+    const historyKeys: Array<string> = this.visibleHistoryItems().map((item: TransferListItem) => this.deviceKey(item))
+    historyKeys.forEach((key: string) => {
+      if (keys.indexOf(key) < 0) keys.push(key)
+    })
+    return keys
   }
 
   private historyItemsForGroup(deviceKey: string): Array<TransferListItem> {
@@ -379,10 +559,6 @@ export struct TransferHistoryPage {
     if (items.length > 0) return items[0].peerName
     const history = this.historyItemsForGroup(deviceKey)
     return history.length > 0 ? history[0].peerName : '未知设备'
-  }
-
-  private isCurrent(item: TransferListItem): boolean {
-    return this.currentTransfers.some((row: TransferListItem) => row.id === item.id)
   }
 }
 

@@ -96,6 +96,17 @@ public struct FileMeta: Codable, Sendable {
     public let authenticationId: String?
     public let issuedAt: Int64?
     public let signature: String?
+    /// 目录树清单的字节数与条目数。仅 payloadKind == "tree" 时出现。
+    /// 故意不纳入 canonicalAuthenticationText：旧版本计算认证文本时不包含这两个字段，
+    /// 一旦加入就会让新版本发往旧版本的普通文件传输签名校验失败。
+    public let manifestSize: Int64?
+    public let entryCount: Int?
+    /// 目录树协议版本：1 = 清单内带哈希（tree-v1），2 = 结构清单 + 哈希尾帧（tree-v2）。
+    /// 与 manifestSize/entryCount 一样不参与认证文本，避免破坏旧版本互验。
+    public let treeVersion: Int?
+    /// 发送端请求内容级去重（仅当接收端广播了 tree-dedup-v1 能力）。
+    /// 与 treeVersion 一样不参与认证文本；去重只影响「跳过发送」，不影响内容校验。
+    public let dedupe: Bool?
 
     public init(
         type: String = "file_meta", app: String = "HMTrans", version: String = hmTransProtocolVersion,
@@ -105,7 +116,9 @@ public struct FileMeta: Codable, Sendable {
         sourceKind: String? = "file", payloadKind: String? = "file", sourceName: String? = nil,
         sourceSize: Int64? = nil, sourceFileCount: Int? = nil, senderFingerprint: String? = nil,
         authenticationVersion: Int? = nil, authenticationId: String? = nil,
-        issuedAt: Int64? = nil, signature: String? = nil
+        issuedAt: Int64? = nil, signature: String? = nil,
+        manifestSize: Int64? = nil, entryCount: Int? = nil, treeVersion: Int? = nil,
+        dedupe: Bool? = nil
     ) {
         self.type = type; self.app = app; self.version = version; self.transferId = transferId
         self.senderDeviceId = senderDeviceId; self.senderName = senderName; self.senderPlatform = senderPlatform
@@ -116,6 +129,8 @@ public struct FileMeta: Codable, Sendable {
         self.senderFingerprint = senderFingerprint
         self.authenticationVersion = authenticationVersion; self.authenticationId = authenticationId
         self.issuedAt = issuedAt; self.signature = signature
+        self.manifestSize = manifestSize; self.entryCount = entryCount; self.treeVersion = treeVersion
+        self.dedupe = dedupe
     }
 
     public var canonicalAuthenticationText: String {
@@ -284,6 +299,68 @@ public struct TransferResult: Codable, Sendable {
 
     public init(type: String, transferId: String, sha256: String?, reason: String?) {
         self.type = type; self.transferId = transferId; self.sha256 = sha256; self.reason = reason
+    }
+}
+
+public struct TransferAck: Codable, Sendable {
+    public let type: String
+    public let transferId: String
+
+    public init(type: String = "transfer_ack", transferId: String) {
+        self.type = type; self.transferId = transferId
+    }
+}
+
+/// 连接保活探测帧。
+///
+/// 连接状态不能只依赖 UDP：广播与单播在手机 VPN、系统省电策略和弱网下都会间歇性丢失，
+/// 而 TCP 才是传输真正使用的通道。用一条独立 TCP 探测确认「对端接收服务此刻可达」，
+/// 才能让两端对连接状态得出同一个结论。
+public struct LinkPing: Codable, Sendable {
+    public let type: String
+    public let app: String
+    public let version: String
+    public let requesterDeviceId: String
+    public let targetDeviceId: String
+    public let requestId: String
+    public let issuedAt: Int64
+
+    public init(
+        type: String = "link_ping",
+        app: String = "HMTrans",
+        version: String = hmTransProtocolVersion,
+        requesterDeviceId: String,
+        targetDeviceId: String,
+        requestId: String,
+        issuedAt: Int64
+    ) {
+        self.type = type; self.app = app; self.version = version
+        self.requesterDeviceId = requesterDeviceId; self.targetDeviceId = targetDeviceId
+        self.requestId = requestId; self.issuedAt = issuedAt
+    }
+}
+
+public struct LinkPong: Codable, Sendable {
+    public let type: String
+    public let app: String
+    public let version: String
+    public let responderDeviceId: String
+    public let targetDeviceId: String
+    public let requestId: String
+    public let issuedAt: Int64
+
+    public init(
+        type: String = "link_pong",
+        app: String = "HMTrans",
+        version: String = hmTransProtocolVersion,
+        responderDeviceId: String,
+        targetDeviceId: String,
+        requestId: String,
+        issuedAt: Int64
+    ) {
+        self.type = type; self.app = app; self.version = version
+        self.responderDeviceId = responderDeviceId; self.targetDeviceId = targetDeviceId
+        self.requestId = requestId; self.issuedAt = issuedAt
     }
 }
 

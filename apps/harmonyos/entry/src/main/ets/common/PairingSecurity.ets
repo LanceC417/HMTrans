@@ -6,6 +6,7 @@ import {
   PairingChallenge,
   PairingConfirmation,
   PairingRequest,
+  TreeEntryResult,
   UnpairRequest,
   createPairingRequest,
   createUnpairRequest,
@@ -154,6 +155,37 @@ export function verifyFileMetaAuthentication(meta: FileMeta, secretHex: string,
   return secureHexEquals(meta.signature, expected)
 }
 
+/** tree-v2 哈希尾帧认证文本：字段拼接规则与 file_meta 认证文本一致。 */
+export function treeEntryAuthenticationText(transferId: string, index: number, path: string,
+  size: number, sha256: string): string {
+  const fields: Array<string> = [transferId, `${index}`, path, `${size}`, sha256]
+  return fields.map((value: string) => {
+    const bytes = new Uint8Array(stringToArrayBuffer(value))
+    return `${bytes.length}:${value}`
+  }).join('|')
+}
+
+export function authenticateTreeEntry(secretHex: string, transferId: string, index: number,
+  path: string, size: number, sha256: string): TreeEntryResult {
+  return {
+    type: 'tree_entry',
+    transferId,
+    index,
+    sha256,
+    signature: authenticationCode(secretHex, 'tree-entry-auth-v1',
+      treeEntryAuthenticationText(transferId, index, path, size, sha256)),
+  }
+}
+
+export function verifyTreeEntryAuthentication(result: TreeEntryResult, transferId: string,
+  path: string, size: number, secretHex: string): boolean {
+  if (result.type !== 'tree_entry' || result.transferId !== transferId ||
+    result.sha256.length !== 64 || !result.signature) return false
+  const expected = authenticationCode(secretHex, 'tree-entry-auth-v1',
+    treeEntryAuthenticationText(transferId, result.index, path, size, result.sha256))
+  return secureHexEquals(result.signature, expected)
+}
+
 export function authenticatedUnpairRequest(requesterDeviceId: string, requesterFingerprint: string,
   targetDeviceId: string, secretHex: string): UnpairRequest {
   const requestId = util.generateRandomUUID(false).toLowerCase()
@@ -174,7 +206,7 @@ export function verifyUnpairRequest(request: UnpairRequest, secretHex: string,
 
 function copyFileMeta(meta: FileMeta, authenticationVersion: number, authenticationId: string,
   issuedAt: number, signature: string): FileMeta {
-  return {
+  const copy: FileMeta = {
     type: meta.type, app: meta.app, version: meta.version, transferId: meta.transferId,
     senderDeviceId: meta.senderDeviceId, senderName: meta.senderName, senderPlatform: meta.senderPlatform,
     fileName: meta.fileName, fileSize: meta.fileSize, sha256: meta.sha256, chunkSize: meta.chunkSize,
@@ -183,6 +215,14 @@ function copyFileMeta(meta: FileMeta, authenticationVersion: number, authenticat
     sourceFileCount: meta.sourceFileCount, senderFingerprint: meta.senderFingerprint,
     authenticationVersion, authenticationId, issuedAt, signature,
   }
+  // 目录树字段必须原样带过去：签名重算会重建整个对象，漏掉它们会让接收端
+  // 读不到清单长度而直接判定「目录树清单大小非法」。它们不参与认证文本，
+  // 因此补齐不影响与旧版本的签名互验。
+  if (meta.manifestSize !== undefined) copy.manifestSize = meta.manifestSize
+  if (meta.entryCount !== undefined) copy.entryCount = meta.entryCount
+  if (meta.treeVersion !== undefined) copy.treeVersion = meta.treeVersion
+  if (meta.dedupe !== undefined) copy.dedupe = meta.dedupe
+  return copy
 }
 
 function pairingTranscript(request: PairingRequest, responderPublicKey: string): string {

@@ -1,4 +1,5 @@
 import { arrayBufferToString } from '../common/Bytes'
+import { logError, logFlow, logWarn } from '../common/TransferLog'
 
 const MAX_CONTROL_LINE_CHARS: number = 64 * 1024
 const MAX_QUEUED_CONTROL_LINES: number = 8
@@ -55,6 +56,7 @@ export class ControlLineInbox {
 
   fail(error: Error): void {
     if (this.terminalError) return
+    logError('INBOX-FAIL', `reason=${error.message}|waiters=${this.waiters.length}|queued=${this.lines.length}`)
     this.terminalError = error
     const waiters = this.waiters
     this.waiters = []
@@ -62,9 +64,16 @@ export class ControlLineInbox {
   }
 
   private deliver(line: string): void {
+    const marker = '"type":"'
+    const start = line.indexOf(marker)
+    const type = start >= 0 ? line.substring(start + marker.length, line.indexOf('"', start + marker.length)) : 'unknown'
+    logFlow('INBOX-LINE', `type=${type}|waiters=${this.waiters.length}|queued=${this.lines.length}`)
     const waiter = this.waiters.shift()
     if (waiter) waiter.resolve(line)
     else if (this.lines.length < MAX_QUEUED_CONTROL_LINES) this.lines.push(line)
-    else this.fail(new Error('待处理控制帧数量超过上限'))
+    else {
+      logWarn('INBOX-QUEUE-OVERFLOW', `type=${type}|max=${MAX_QUEUED_CONTROL_LINES}`)
+      this.fail(new Error('待处理控制帧数量超过上限'))
+    }
   }
 }

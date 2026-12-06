@@ -96,6 +96,41 @@ public func requestUnpair(
     return try readJSONLine(connection: connection)
 }
 
+/// 连接保活探测：向对端接收服务发一条 link_ping 并等待 link_pong。
+///
+/// 只有拿到对端应用层回执才算「对端真的在线」——纯 TCP 端口可连只能证明网络可达，
+/// 不能证明对端接收服务还活着（端口可能被别的进程占用，或应用已退出但套接字未回收）。
+public func linkPing(
+    host: String,
+    port: UInt16 = defaultPort,
+    requesterDeviceId: String,
+    targetDeviceId: String,
+    timeout: TimeInterval = 1.5
+) -> Bool {
+    let requestId = UUID().uuidString.lowercased()
+    let request = LinkPing(
+        requesterDeviceId: requesterDeviceId,
+        targetDeviceId: targetDeviceId,
+        requestId: requestId,
+        issuedAt: Int64(Date().timeIntervalSince1970 * 1_000)
+    )
+    guard let connection = try? BlockingNetworkConnection.connect(
+        host: host,
+        port: port,
+        operationTimeout: timeout
+    ) else { return false }
+    defer { connection.cancel() }
+    do {
+        try sendJSONLine(request, connection: connection)
+        let pong: LinkPong = try readJSONLine(connection: connection, totalTimeout: timeout)
+        return pong.type == "link_pong"
+            && pong.requestId == requestId
+            && pong.responderDeviceId == targetDeviceId
+    } catch {
+        return false
+    }
+}
+
 /// 通过兼容 HMTrans v0.2 的 TCP 线协议发送一个可续传文件载荷。
 public func sendFile(
     fileURL: URL,
@@ -130,7 +165,9 @@ public func sendFile(
         senderDeviceId: senderDeviceId,
         senderName: senderName,
         senderPlatform: senderPlatform,
-        fileName: fileURL.lastPathComponent,
+        // 文件夹载荷的 fileURL 是内部 zip，必须在协议层就带真实文件夹名，
+        // 否则接收端历史记录会显示成 zip 包。
+        fileName: sourceName ?? fileURL.lastPathComponent,
         fileSize: fileSize,
         sha256: sha256,
         totalChunks: totalChunks,
@@ -181,9 +218,13 @@ public func sendFile(
 
     try control?.waitIfNeeded()
     let result: TransferResult = try readJSONLine(connection: connection)
+    guard result.transferId == transferId else {
+        throw HMTransError.protocolError("接收方回执任务不匹配：\(result.transferId)")
+    }
     guard result.type == "transfer_success" else {
         throw HMTransError.protocolError("接收方报告失败：\(result.reason ?? "unknown")")
     }
+    try? sendJSONLine(TransferAck(transferId: transferId), connection: connection)
 }
 
 /// 接收单个文件，并在首个连接完成后返回。
@@ -238,7 +279,8 @@ public func receiveOneFile(
         outputDirectory: outputDirectory,
         firstLine: firstLine,
         shouldAccept: shouldAccept,
-        onProgress: onProgress
+        onProgress: onProgress,
+        treeEntrySecret: nil
     )
 }
 
@@ -258,8 +300,46 @@ public final class PersistentFileReceiver: @unchecked Sendable {
     private var activeTransfers: [String: BlockingNetworkConnection] = [:]
     private var pausedTransferIDs: Set<String> = []
     private var cancelledTransferIDs: Set<String> = []
+    /// 本机设备 ID，用于应答 link_ping 与校验对端身份。
+    private var selfDeviceID: String = ""
+    /// 收到对端 link_ping 时回调对端设备 ID。
+    private var linkPingObserver: ((String) -> Void)?
+    /// 按 file_meta 找出对端配对密钥，用于校验 tree-v2 的逐条目哈希尾帧。
+    private var treeEntrySecretProvider: (@Sendable (FileMeta) -> String?)?
+    /// 已交付内容索引：tree-dedup-v1 用它判断哪些条目可以跳过传输。
+    private var treeCatalog: TreeContentCatalog = .shared
 
     public init() {}
+
+    /// 启动接收服务前写入本机设备 ID；未写入时保活探测一律不应答。
+    public func setSelfDeviceID(_ deviceID: String) {
+        lock.lock()
+        selfDeviceID = deviceID
+        lock.unlock()
+    }
+
+    /// 入站 link_ping 是比本机主动探测更强的在线证据：对端能连上监听端口，
+    /// 说明它可达且 TCP 栈正常。上层必须据此刷新在线状态，否则单向探测超时
+    /// 会让本机在「已连接 / 未连接」之间反复翻转，而对端一直显示已连接。
+    public func setLinkPingObserver(_ observer: ((String) -> Void)?) {
+        lock.lock()
+        linkPingObserver = observer
+        lock.unlock()
+    }
+
+    /// 上层用已配对设备的共享密钥校验 tree-v2 哈希尾帧；未提供时跳过尾帧签名校验（与 file_meta 未签名时的信任级别一致）。
+    public func setTreeEntrySecretProvider(_ provider: (@Sendable (FileMeta) -> String?)?) {
+        lock.lock()
+        treeEntrySecretProvider = provider
+        lock.unlock()
+    }
+
+    /// 测试或宿主可注入独立的内容索引，避免用例污染真实用户目录。
+    public func setTreeCatalog(_ catalog: TreeContentCatalog) {
+        lock.lock()
+        treeCatalog = catalog
+        lock.unlock()
+    }
 
     public func start(
         port: UInt16 = defaultPort,
@@ -396,6 +476,35 @@ public final class PersistentFileReceiver: @unchecked Sendable {
                     IncomingEnvelope.self,
                     from: Data(firstLine.utf8)
                 )
+                if envelope.type == "link_ping" {
+                    // 保活探测不携带任何业务数据，必须立即回执并释放连接，
+                    // 不能进入文件接收状态机，也不能占用接收连接配额。
+                    let ping = try JSONDecoder().decode(LinkPing.self, from: Data(firstLine.utf8))
+                    self.lock.lock()
+                    let selfDeviceID = self.selfDeviceID
+                    self.lock.unlock()
+                    let compatible = ping.app == "HMTrans"
+                        && ping.version == hmTransProtocolVersion
+                        && !selfDeviceID.isEmpty
+                        && ping.targetDeviceId == selfDeviceID
+                        && !ping.requestId.isEmpty
+                    if compatible {
+                        try sendJSONLine(
+                            LinkPong(
+                                responderDeviceId: selfDeviceID,
+                                targetDeviceId: ping.requesterDeviceId,
+                                requestId: ping.requestId,
+                                issuedAt: Int64(Date().timeIntervalSince1970 * 1_000)
+                            ),
+                            connection: blocking
+                        )
+                        self.lock.lock()
+                        let observer = self.linkPingObserver
+                        self.lock.unlock()
+                        observer?(ping.requesterDeviceId)
+                    }
+                    return
+                }
                 if envelope.type == "pairing_request" {
                     let request = try JSONDecoder().decode(PairingRequest.self, from: Data(firstLine.utf8))
                     let compatible = request.app == "HMTrans"
@@ -475,12 +584,19 @@ public final class PersistentFileReceiver: @unchecked Sendable {
                     self.activeTransfers.removeValue(forKey: meta.transferId)
                     self.lock.unlock()
                 }
+                self.lock.lock()
+                let secretProvider = self.treeEntrySecretProvider
+                let catalog = self.treeCatalog
+                self.lock.unlock()
+                let treeEntrySecret = secretProvider?(meta)
                 let received = try receiveFromConnection(
                     connection: blocking,
                     outputDirectory: outputDirectory,
                     firstLine: firstLine,
                     shouldAccept: shouldAccept,
-                    onProgress: onProgress
+                    onProgress: onProgress,
+                    treeEntrySecret: treeEntrySecret,
+                    treeCatalog: catalog
                 )
                 onConnectionResult(.success(received))
             } catch {
@@ -513,6 +629,16 @@ private func removeStagingFiles(transferID: String) {
     let staging = root.appendingPathComponent("HMTrans/Staging", isDirectory: true)
     try? FileManager.default.removeItem(at: staging.appendingPathComponent(safeID).appendingPathExtension("part"))
     try? FileManager.default.removeItem(at: staging.appendingPathComponent(safeID).appendingPathExtension("meta.json"))
+    // 目录树暂存：重建中的目录树、清单与续传进度。
+    try? FileManager.default.removeItem(
+        at: staging.appendingPathComponent("\(safeID)-tree", isDirectory: true)
+    )
+    try? FileManager.default.removeItem(
+        at: staging.appendingPathComponent("\(safeID)-tree.manifest.json")
+    )
+    try? FileManager.default.removeItem(
+        at: staging.appendingPathComponent("\(safeID)-tree.progress.json")
+    )
 }
 
 private struct IncomingEnvelope: Decodable {
@@ -541,7 +667,7 @@ private final class ListenerBox: @unchecked Sendable {
     }
 }
 
-private final class BlockingNetworkConnection: @unchecked Sendable {
+final class BlockingNetworkConnection: @unchecked Sendable {
     private let connection: NWConnection
     private let queue: DispatchQueue
     private let operationTimeout: TimeInterval
@@ -614,10 +740,91 @@ private final class BlockingNetworkConnection: @unchecked Sendable {
         throw HMTransError.protocolError("控制消息超过 \(maxBytes) bytes")
     }
 
+    func waitForAcknowledgement(
+        transferId: String,
+        timeout: TimeInterval = 15,
+        retransmit: () throws -> Void
+    ) {
+        let semaphore = DispatchSemaphore(value: 0)
+        var inbox = Data()
+        let deadline = Date().addingTimeInterval(timeout)
+        var nextRetransmission = Date().addingTimeInterval(0.5)
+        var box = receiveAcknowledgementChunk(semaphore: semaphore)
+
+        while Date() < deadline {
+            if let newline = inbox.firstIndex(of: 0x0A) {
+                let lineData = inbox[..<newline]
+                inbox.removeSubrange(..<inbox.index(after: newline))
+                if let acknowledgement = try? JSONDecoder().decode(TransferAck.self, from: Data(lineData)),
+                   acknowledgement.type == "transfer_ack", acknowledgement.transferId == transferId {
+                    return
+                }
+                guard inbox.count <= 64 * 1_024 else { return }
+                box = receiveAcknowledgementChunk(semaphore: semaphore)
+                continue
+            }
+
+            let waitInterval = min(0.5, max(0.001, deadline.timeIntervalSinceNow))
+            if semaphore.wait(timeout: .now() + waitInterval) == .success {
+                do {
+                    inbox.append(try box.value.get())
+                } catch {
+                    return
+                }
+                guard inbox.count <= 64 * 1_024 else { return }
+                box = receiveAcknowledgementChunk(semaphore: semaphore)
+            } else if Date() >= nextRetransmission {
+                do {
+                    try retransmit()
+                } catch {
+                    return
+                }
+                nextRetransmission = Date().addingTimeInterval(0.5)
+            }
+        }
+    }
+
+    private func receiveAcknowledgementChunk(semaphore: DispatchSemaphore) -> ResultBox<Data> {
+        let box = ResultBox<Data>()
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, isComplete, error in
+            if let error {
+                box.set(.failure(HMTransError.system("recv 失败：\(error.localizedDescription)")))
+            } else if let data, !data.isEmpty {
+                box.set(.success(data))
+            } else if isComplete {
+                box.set(.failure(HMTransError.protocolError("连接已关闭")))
+            } else {
+                box.set(.failure(HMTransError.protocolError("读取到空数据")))
+            }
+            semaphore.signal()
+        }
+        return box
+    }
+
+    /// 精确读取指定字节数，用于读取目录树清单这类「先声明长度」的载荷。
+    func readExactBytes(count: Int) throws -> Data {
+        guard count >= 0 else {
+            throw HMTransError.protocolError("读取长度非法：\(count)")
+        }
+        var result = Data()
+        result.reserveCapacity(count)
+        if !inbox.isEmpty {
+            let take = min(inbox.count, count)
+            result.append(inbox.prefix(take))
+            inbox.removeSubrange(..<inbox.index(inbox.startIndex, offsetBy: take))
+        }
+        while result.count < count {
+            let requested = min(defaultChunkSize, count - result.count)
+            result.append(try readSome(maximumLength: requested))
+        }
+        return result
+    }
+
     func readPayload(
         to tempURL: URL,
         fileSize: Int64,
         startingOffset: Int64 = 0,
+        chunkSize: Int = defaultChunkSize,
         onProgress: ProgressHandler?
     ) throws {
         if startingOffset == 0 {
@@ -648,13 +855,62 @@ private final class BlockingNetworkConnection: @unchecked Sendable {
         }
 
         while remaining > 0 {
-            let requested = min(defaultChunkSize, Int(remaining))
+            let requested = min(max(1, chunkSize), Int(remaining))
             let data = try readSome(maximumLength: requested)
             try handle.write(contentsOf: data)
             remaining -= Int64(data.count)
             received += Int64(data.count)
             onProgress?(received, fileSize)
         }
+    }
+
+    /// 读取指定字节数的载荷，同时增量计算 SHA-256 并返回十六进制摘要。
+    /// tree-v2 接收端不需要在落盘后再读一遍文件，40 GB 级目录可省掉一次全量磁盘读取。
+    func readPayloadHashing(
+        to tempURL: URL,
+        fileSize: Int64,
+        startingOffset: Int64 = 0,
+        chunkSize: Int = defaultChunkSize,
+        onProgress: ProgressHandler?
+    ) throws -> String {
+        if startingOffset == 0 {
+            try? FileManager.default.removeItem(at: tempURL)
+            guard FileManager.default.createFile(atPath: tempURL.path, contents: nil) else {
+                throw HMTransError.system("无法创建临时接收文件：\(tempURL.lastPathComponent)")
+            }
+        }
+        let handle = try FileHandle(forWritingTo: tempURL)
+        defer { try? handle.close() }
+        if startingOffset > 0 {
+            try handle.seek(toOffset: UInt64(startingOffset))
+        }
+
+        var hasher = SHA256()
+        var remaining = fileSize - startingOffset
+        var received = startingOffset
+        onProgress?(received, fileSize)
+
+        if !inbox.isEmpty, remaining > 0 {
+            let count = min(inbox.count, Int(remaining))
+            let chunk = Data(inbox.prefix(count))
+            try handle.write(contentsOf: chunk)
+            hasher.update(data: chunk)
+            inbox.removeSubrange(..<inbox.index(inbox.startIndex, offsetBy: count))
+            remaining -= Int64(count)
+            received += Int64(count)
+            onProgress?(received, fileSize)
+        }
+
+        while remaining > 0 {
+            let requested = min(max(1, chunkSize), Int(remaining))
+            let data = try readSome(maximumLength: requested)
+            try handle.write(contentsOf: data)
+            hasher.update(data: data)
+            remaining -= Int64(data.count)
+            received += Int64(data.count)
+            onProgress?(received, fileSize)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     private func startAndWait(role: String) throws {
@@ -732,16 +988,21 @@ private func receiveFromConnection(
     outputDirectory: String,
     firstLine: String,
     shouldAccept: ReceiveDecisionHandler,
-    onProgress: ReceiveProgressHandler?
+    onProgress: ReceiveProgressHandler?,
+    treeEntrySecret: String? = nil,
+    treeCatalog: TreeContentCatalog = .shared
 ) throws -> ReceivedFile? {
     let meta = try JSONDecoder().decode(FileMeta.self, from: Data(firstLine.utf8))
+    coreLog.info("RECV-META \(meta.transferId, privacy: .public) type=\(meta.payloadKind ?? "file", privacy: .public) size=\(meta.fileSize)")
     guard meta.type == "file_meta", meta.app == "HMTrans", meta.version == hmTransProtocolVersion,
           !meta.transferId.isEmpty, meta.fileSize >= 0, meta.chunkSize > 0,
           meta.totalChunks >= 0, meta.sha256.count == 64 else {
         throw HMTransError.protocolError("不支持的元数据消息")
     }
 
-    guard shouldAccept(meta) else {
+    let accepted = shouldAccept(meta)
+    coreLog.info("RECV-DECISION \(meta.transferId, privacy: .public) accepted=\(accepted)")
+    guard accepted else {
         try sendJSONLine(
             ReceiveDecision(accepted: false, reason: "user_rejected"),
             connection: connection
@@ -753,10 +1014,6 @@ private func receiveFromConnection(
         atPath: outputDirectory,
         withIntermediateDirectories: true
     )
-    let destinationURL = uniqueDestinationURL(
-        directory: URL(fileURLWithPath: outputDirectory),
-        fileName: meta.fileName
-    )
     let stagingRoot = (try FileManager.default.url(
         for: .applicationSupportDirectory,
         in: .userDomainMask,
@@ -766,6 +1023,68 @@ private func receiveFromConnection(
         .appendingPathComponent("HMTrans", isDirectory: true)
         .appendingPathComponent("Staging", isDirectory: true)
     try FileManager.default.createDirectory(at: stagingRoot, withIntermediateDirectories: true)
+
+    // 目录树载荷走独立分支：不落单文件分片，而是按清单重建目录结构。
+    if meta.payloadKind == "tree" {
+        // 协商顺序与单文件一致：手机发送端收到接受回执后才会发清单，
+        // 不先回这行双方会互相等待直到发送端超时。
+        try sendJSONLine(
+            ReceiveDecision(accepted: true, reason: nil, resumeOffset: 0),
+            connection: connection
+        )
+        let publishedURL: URL
+        do {
+            publishedURL = try receiveDirectoryTree(
+                connection: connection,
+                meta: meta,
+                stagingRoot: stagingRoot,
+                outputDirectory: URL(fileURLWithPath: outputDirectory, isDirectory: true),
+                onProgress: onProgress,
+                entrySecret: treeEntrySecret,
+                catalog: treeCatalog
+            )
+        } catch {
+            // 断开前把失败回执发给发送端，否则手机侧只能看到「连接已关闭」。
+            try? sendJSONLine(
+                TransferResult(
+                    type: "transfer_failed",
+                    transferId: meta.transferId,
+                    sha256: nil,
+                    reason: "receive_exception:\(error.localizedDescription)"
+                ),
+                connection: connection
+            )
+            throw error
+        }
+        coreLog.info("RECV-TREE-RESULT-SENT \(meta.transferId, privacy: .public)")
+        try sendJSONLine(
+            TransferResult(
+                type: "transfer_success",
+                transferId: meta.transferId,
+                sha256: meta.sha256,
+                reason: nil
+            ),
+            connection: connection
+        )
+        connection.waitForAcknowledgement(transferId: meta.transferId) {
+            try sendJSONLine(
+                TransferResult(
+                    type: "transfer_success",
+                    transferId: meta.transferId,
+                    sha256: meta.sha256,
+                    reason: nil
+                ),
+                connection: connection
+            )
+        }
+        coreLog.info("RECV-TREE-ACK-DONE \(meta.transferId, privacy: .public)")
+        return ReceivedFile(meta: meta, url: publishedURL)
+    }
+
+    let destinationURL = uniqueDestinationURL(
+        directory: URL(fileURLWithPath: outputDirectory),
+        fileName: meta.fileName
+    )
     let safeTransferID = meta.transferId.replacingOccurrences(
         of: "[^A-Za-z0-9._-]",
         with: "_",
@@ -830,23 +1149,40 @@ private func receiveFromConnection(
 
     let receivedHash = try sha256Hex(for: tempURL)
     if receivedHash == meta.sha256 {
-        let publishedURL = try publishReceivedPayload(
-            meta: meta,
-            payloadURL: tempURL,
-            defaultDestination: destinationURL,
-            outputDirectory: URL(fileURLWithPath: outputDirectory, isDirectory: true),
-            stagingRoot: stagingRoot
-        )
+        let publishedURL: URL
+        do {
+            publishedURL = try publishReceivedPayload(
+                meta: meta,
+                payloadURL: tempURL,
+                defaultDestination: destinationURL,
+                outputDirectory: URL(fileURLWithPath: outputDirectory, isDirectory: true),
+                stagingRoot: stagingRoot
+            )
+        } catch {
+            try? sendJSONLine(
+                TransferResult(
+                    type: "transfer_failed",
+                    transferId: meta.transferId,
+                    sha256: receivedHash,
+                    reason: "publish_exception:\(error.localizedDescription)"
+                ),
+                connection: connection
+            )
+            throw error
+        }
         try? FileManager.default.removeItem(at: metadataURL)
-        try sendJSONLine(
-            TransferResult(
-                type: "transfer_success",
-                transferId: meta.transferId,
-                sha256: receivedHash,
-                reason: nil
-            ),
-            connection: connection
+        let result = TransferResult(
+            type: "transfer_success",
+            transferId: meta.transferId,
+            sha256: receivedHash,
+            reason: nil
         )
+        coreLog.info("RECV-FILE-RESULT-SENT \(meta.transferId, privacy: .public)")
+        try sendJSONLine(result, connection: connection)
+        connection.waitForAcknowledgement(transferId: meta.transferId) {
+            try sendJSONLine(result, connection: connection)
+        }
+        coreLog.info("RECV-FILE-ACK-DONE \(meta.transferId, privacy: .public)")
         return ReceivedFile(meta: meta, url: publishedURL)
     }
 
@@ -885,13 +1221,13 @@ public func formatBytes(_ bytes: Int64) -> String {
     return "\(String(format: "%.2f", value)) \(units[index])"
 }
 
-private func sendJSONLine<T: Encodable>(_ value: T, connection: BlockingNetworkConnection) throws {
+func sendJSONLine<T: Encodable>(_ value: T, connection: BlockingNetworkConnection) throws {
     var data = try JSONEncoder().encode(value)
     data.append(0x0A)
     try connection.send(data)
 }
 
-private func readJSONLine<T: Decodable>(connection: BlockingNetworkConnection) throws -> T {
+func readJSONLine<T: Decodable>(connection: BlockingNetworkConnection) throws -> T {
     let line = try connection.readLine()
     guard let data = line.data(using: .utf8) else {
         throw HMTransError.protocolError("消息不是有效 UTF-8")
@@ -899,7 +1235,24 @@ private func readJSONLine<T: Decodable>(connection: BlockingNetworkConnection) t
     return try JSONDecoder().decode(T.self, from: data)
 }
 
-private func streamFile(
+/// 带独立总时限的读取入口。保活探测不能沿用传输的默认超时，否则一次丢包就要等很久。
+func readJSONLine<T: Decodable>(
+    connection: BlockingNetworkConnection,
+    totalTimeout: TimeInterval
+) throws -> T {
+    let line = try connection.readLine(totalTimeout: totalTimeout)
+    guard let data = line.data(using: .utf8) else {
+        throw HMTransError.protocolError("消息不是有效 UTF-8")
+    }
+    return try JSONDecoder().decode(T.self, from: data)
+}
+
+/// 计算一段内存数据的 SHA-256，供目录树清单校验使用。
+func sha256Hex(for data: Data) -> String {
+    SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+}
+
+func streamFile(
     _ fileURL: URL,
     connection: BlockingNetworkConnection,
     fileSize: Int64,

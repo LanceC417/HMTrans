@@ -192,6 +192,9 @@ extension TransferViewModel {
     }
 
     func completeTransfer(id: UUID, success: Bool, detail: String) {
+        // 任务进入终态后必须同时撤销退避重试与在途标记，否则后台会继续尝试重连。
+        cancelAutomaticResume(id: id)
+        inFlightSendTransferIDs.remove(id)
         guard let index = currentTransfers.firstIndex(where: { $0.id == id }) else { return }
         var item = currentTransfers.remove(at: index)
         item.progress = success ? 1 : item.progress
@@ -203,6 +206,8 @@ extension TransferViewModel {
     }
 
     func handleSystemWillSleep() {
+        cancelAllAutomaticResumes()
+        inFlightSendTransferIDs.removeAll()
         for (id, control) in transferControls {
             if let index = currentTransfers.firstIndex(where: { $0.id == id }) {
                 currentTransfers[index].state = .waiting
@@ -251,17 +256,22 @@ extension TransferViewModel {
     }
 
     func appendHistory(_ item: TransferListItem) {
+        // 自动续传等路径可能让同一任务二次收敛；按 ID 去重，避免历史出现重复记录。
+        historyTransfers.removeAll { $0.id == item.id }
         historyTransfers.insert(item, at: 0)
         persistTransfers()
     }
 
     func persistTransfers() {
-        persistenceTask?.cancel()
+        // 合并 500ms 内的连续更新，但不要每次调用都取消重建任务：
+        // 传输中进度回调可能每 100ms 一次，旧实现会让任务永远处于取消状态，
+        // 结果活动任务的快照从未落库（App 重启后只能恢复旧记录）。
+        guard persistenceTask == nil else { return }
         persistenceTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(500))
-            guard !Task.isCancelled, let self else { return }
-            store.save(current: currentTransfers, history: historyTransfers)
-            persistenceTask = nil
+            guard let self else { return }
+            self.persistenceTask = nil
+            self.store.save(current: self.currentTransfers, history: self.historyTransfers)
         }
     }
 
@@ -297,5 +307,22 @@ private func transferCompletionDetail(prefix: String, item: TransferListItem) ->
     let sizeText = size > 0 ? formatBytes(size) : "未知大小"
     let typeText = item.fileType.isEmpty ? fileTypeLabel(item.fileName) : item.fileType
     let averageText = size > 0 ? "\(formatBytes(Int64(Double(size) / elapsed)))/s" : "-"
-    return "\(prefix) · \(sizeText) · \(typeText) · 平均 \(averageText)"
+    // 完成记录保留大小/类型/平均速度，并追加本次传输的总耗时：四项用 · 连接。
+    return "\(prefix) · \(sizeText) · \(typeText) · 平均 \(averageText) · 耗时 \(transferDurationText(elapsed))"
+}
+
+/// 把秒数格式化为「12 秒」「9 分 55 秒」「1 小时 3 分」这类中文可读时长。
+/// 小于 1 秒的传输显示「不足 1 秒」，避免出现「0 秒」这种误导性文案。
+private func transferDurationText(_ seconds: TimeInterval) -> String {
+    let total = max(Int(seconds.rounded()), 0)
+    if total < 1 { return "不足 1 秒" }
+    if total < 60 { return "\(total) 秒" }
+    if total < 3600 {
+        let minutes = total / 60
+        let remainder = total % 60
+        return remainder == 0 ? "\(minutes) 分" : "\(minutes) 分 \(remainder) 秒"
+    }
+    let hours = total / 3600
+    let minutes = (total % 3600) / 60
+    return minutes == 0 ? "\(hours) 小时" : "\(hours) 小时 \(minutes) 分"
 }

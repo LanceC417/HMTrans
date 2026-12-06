@@ -3,6 +3,7 @@ import { relationalStore } from '@kit.ArkData'
 import { TransferListItem, TransferListItemOptions } from '../models/TransferListItem'
 import { DeviceInfo } from '../common/Protocol'
 import { errorText } from '../common/ErrorText'
+import { logFlow } from '../common/TransferLog'
 
 const DATABASE_NAME: string = 'HMTrans.db'
 const SNAPSHOT_KEY: string = 'transfer_snapshot'
@@ -187,6 +188,7 @@ export class TransferStore {
   }
 
   async recordDiagnostic(code: string, message: string, transferId?: string): Promise<void> {
+    logFlow('DIAGNOSTIC', `code=${code}|transferId=${transferId ?? ''}|message=${message}`)
     if (!this.store) {
       return
     }

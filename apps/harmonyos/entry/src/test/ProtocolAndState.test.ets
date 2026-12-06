@@ -1,7 +1,7 @@
 import { describe, expect, it } from '@ohos/hypium'
 import { common } from '@kit.AbilityKit'
 import { picker } from '@kit.CoreFileKit'
-import { DeviceInfo, FileMeta } from '../main/ets/common/Protocol'
+import { DeviceInfo, FileMeta, TreeEntryResult } from '../main/ets/common/Protocol'
 import { HMTDocumentPicker, PadTransferController, PadTransferHost } from '../main/ets/controllers/PadTransferController'
 import { PadNetworkController } from '../main/ets/controllers/PadNetworkController'
 import { PadNetworkHost } from '../main/ets/controllers/PadNetworkHost'
@@ -11,7 +11,20 @@ import { DropUriService } from '../main/ets/services/DropUriService'
 import { OutgoingTransferCallbacks, OutgoingTransferCoordinator, OutgoingIdentity } from '../main/ets/services/OutgoingTransferCoordinator'
 import { ReceiveDirectoryAccess, ReceiveDirectoryService } from '../main/ets/services/ReceiveDirectoryService'
 import { StagingStorageService } from '../main/ets/services/StagingStorageService'
-import { sendTransferAcknowledgement, TcpTransferService } from '../main/ets/services/TcpTransferService'
+import { sendTransferAcknowledgement, SendFileOptions, TcpTransferService } from '../main/ets/services/TcpTransferService'
+import {
+  TreeSource,
+  TreeSourceEntry,
+  encodeTreeEntryResult,
+  parseTreeManifest,
+  rebindTreeSource,
+  validateTreeManifest,
+} from '../main/ets/services/TreeProtocol'
+import {
+  authenticateTreeEntry,
+  treeEntryAuthenticationText,
+  verifyTreeEntryAuthentication,
+} from '../main/ets/common/PairingSecurity'
 import { TransferStore } from '../main/ets/persistence/TransferStore'
 import {
   createFileMeta,
@@ -99,6 +112,15 @@ class CompletingOutgoingCoordinator extends OutgoingTransferCoordinator {
     _cleanupSource: boolean = true): Promise<boolean> {
     callbacks.onComplete(transferId)
     return true
+  }
+}
+
+/** 模拟成功回执已到达、但关连接阶段报错的极端时序。 */
+class PostSuccessFailureTransferService extends TcpTransferService {
+  async sendDirectoryTreeToMac(options: SendFileOptions, _tree: TreeSource): Promise<void> {
+    options.callbacks.onVerifying?.()
+    options.callbacks.onVerified?.()
+    throw new Error('connection_closed')
   }
 }
 
@@ -295,6 +317,9 @@ class PreparationFailureCallbacks implements OutgoingTransferCallbacks {
     this.failedOptions = options
     this.failedDetail = detail
   }
+  onPreparationProgress(_transferId: string, _deviceId: string, _status: string): void {}
+  onVerifying(_transferId: string): void {}
+  onVerified(_transferId: string): void {}
   isSourceReferenced(_path: string): boolean { return false }
 }
 
@@ -317,8 +342,10 @@ class FolderArchiveStorage implements ArchiveStorage {
 
   fileSize(path: string): number { return path.endsWith('.zip') ? 42 : 0 }
 
-  async copyDirectory(sourceUri: string, destinationPath: string): Promise<void> {
+  async copyDirectory(sourceUri: string, destinationPath: string,
+    onProgress?: (processed: number, total: number) => void): Promise<void> {
     this.calls.push('copy')
+    if (onProgress) onProgress(1, 2)
     this.copiedSource = sourceUri
     this.copiedDestination = destinationPath
     if (this.copyError.length > 0) throw new Error(this.copyError)
@@ -408,6 +435,47 @@ export default function protocolAndStateTest(): void {
       expect(sender.sentLine).assertEqual('{"type":"transfer_ack","transferId":"transfer-stalled-ack"}\n')
     })
 
+    it('does not revert to waiting after receiver success', 0, async () => {
+      const device: DeviceInfo = createDeviceInfo('Mac', 51888, 'mac-id', '192.168.1.2', 'macOS', '26', 'mac-fingerprint')
+      const identity: OutgoingIdentity = {
+        deviceId: 'pad-id', deviceName: 'MatePad', fingerprint: 'pad-fingerprint', sharedSecrets: new Map<string, string>(),
+      }
+      const tree: TreeSource = {
+        transferId: 'shared-1', rootName: 'folder', entries: [], manifestText: '{}',
+        manifestSha256: 'a'.repeat(64), totalSize: 0, fileCount: 0, version: 1,
+      }
+      const source: SendableSource = {
+        uri: '/data/app/files/folder', originalUri: 'file://docs/folder', displayName: 'folder',
+        isArchive: false, fileSize: 0, fileType: '文件夹', stagingOwned: false,
+        sourceSize: 0, sourceFileCount: 0, tree,
+      }
+      let verified: number = 0
+      let waiting: number = 0
+      let failed: number = 0
+      const callbacks: OutgoingTransferCallbacks = {
+        onStatus: (_value: string) => {},
+        onBegin: (_options: TransferListItemOptions, _deviceId: string) => {},
+        onProgress: (_transferId: string, _current: number, _total: number) => {},
+        onComplete: (_transferId: string) => {},
+        onPermanentFailure: (_transferId: string, _detail: string) => { failed += 1 },
+        onWaiting: (_transferId: string, _detail: string) => { waiting += 1 },
+        onActivity: (_active: boolean) => {},
+        onPreparationFailure: (_options: TransferListItemOptions, _deviceId: string, _detail: string) => {},
+        onPreparationProgress: (_transferId: string, _deviceId: string, _status: string) => {},
+        onVerifying: (_transferId: string) => {},
+        onVerified: (_transferId: string) => { verified += 1 },
+        isSourceReferenced: (_path: string) => false,
+      }
+      const coordinator = new OutgoingTransferCoordinator(
+        new PostSuccessFailureTransferService(), new ArchiveService())
+
+      await coordinator.sendPrepared(source, device, identity, callbacks, 'transfer-verified')
+
+      expect(verified).assertEqual(1)
+      expect(waiting).assertEqual(0)
+      expect(failed).assertEqual(0)
+    })
+
     it('binds unpair request to both stable device identities', 0, () => {
       const secret = '33'.repeat(32)
       const request = authenticatedUnpairRequest('pad-id', 'pad-fingerprint', 'mac-id', secret)
@@ -476,7 +544,25 @@ export default function protocolAndStateTest(): void {
       expect(host.currentTransfers.length).assertEqual(0)
       expect(host.historyTransfers.length).assertEqual(1)
       expect(host.historyTransfers[0].state).assertEqual('已完成')
+      // Repeat 按键值复用节点：完成后历史行必须是原对象实例，否则行会冻结在旧状态。
+      expect(host.historyTransfers[0] === item).assertTrue()
       expect(host.pendingUiTasks.length).assertEqual(1)
+    })
+
+    it('converges completion on the same item instance for Repeat key reuse', 0, () => {
+      const state = new TransferStateService()
+      const item = new TransferListItem({
+        id: 'transfer-same-instance', fileName: 'video.mp4', peerName: 'Mac', direction: TransferDirection.Sending,
+        progress: 80, detail: '传输中', state: TransferState.Active, timeText: '12:00', startedAt: Date.now(),
+        fileSize: 200, fileType: 'MP4', deviceId: 'mac-id',
+      })
+      const result = state.complete([item], item.id, true, '发送完成', '/download/video.mp4', 'mac-id')
+      expect(result.current.length).assertEqual(0)
+      expect(result.historyItem === item).assertTrue()
+      expect(item.progress).assertEqual(100)
+      expect(item.state).assertEqual('已完成')
+      expect(item.localPath).assertEqual('/download/video.mp4')
+      expect(item.detail.startsWith('发送完成')).assertTrue()
     })
 
     it('keeps the picker-time target when a deep folder selection outlives discovery', 0, async () => {
@@ -644,6 +730,123 @@ export default function protocolAndStateTest(): void {
       expect(storage.calls.join(',')).assertEqual('copy,summary,compress,remove')
       expect(storage.removedPaths.length).assertEqual(1)
       expect(storage.removedPaths[0]).assertEqual(`${context.filesDir}/HMTrans/Staging/Sources/transfer-folder`)
+    })
+
+    it('stages the picker folder before building the tree manifest', 0, async () => {      const storage = new FolderArchiveStorage()
+      const context = { filesDir: '/data/app/files' } as common.UIAbilityContext
+      const pickerUri = 'file://docs/storage/Users/currentUser/Images/%E5%8E%86%E5%8F%B2%E5%9B%BE%E5%BA%93'
+      const stagedDirectory = `${context.filesDir}/HMTrans/Staging/Sources/transfer-tree/历史图库`
+      const fakeTree: TreeSource = {
+        transferId: 'transfer-tree',
+        rootName: '历史图库',
+        entries: [{ path: '历史图库/a.jpg', kind: 'file', size: 8, sha256: '0'.repeat(64) }],
+        manifestText: '{}', manifestSha256: 'f'.repeat(64), totalSize: 8, fileCount: 1, version: 1,
+      }
+      const builtRoots: Array<string> = []
+      const archiveService = new ArchiveService(storage,
+        (rootPath: string, rootName: string, _transferId: string,
+          _hashFile: (path: string) => Promise<string>,
+          _onProgress?: (processed: number, total: number) => void): Promise<TreeSource> => {
+          builtRoots.push(rootPath)
+          expect(rootName).assertEqual('历史图库')
+          return Promise.resolve(fakeTree)
+        })
+
+      const source = await archiveService.prepare(pickerUri, context, 'transfer-tree', true,
+        (_status: string): void => {}, false)
+
+      expect(storage.copiedSource).assertEqual(pickerUri)
+      expect(storage.copiedDestination).assertEqual(`${context.filesDir}/HMTrans/Staging/Sources/transfer-tree`)
+      // 官方契约：fs.listFile 只接受沙箱路径，树清单必须对暂存后的真实路径枚举。
+      expect(builtRoots.length).assertEqual(1)
+      expect(builtRoots[0]).assertEqual(stagedDirectory)
+      expect(source.uri).assertEqual(stagedDirectory)
+      expect(source.isArchive).assertFalse()
+      expect(source.stagingOwned).assertTrue()
+      expect(source.tree !== undefined).assertTrue()
+      expect(source.fileSize).assertEqual(8)
+      expect(source.sourceFileCount).assertEqual(1)
+      expect(storage.calls.join(',')).assertEqual('copy')
+    })
+
+    it('rebinds a shared tree manifest to the per-target transfer id', 0, () => {
+      const entries: Array<TreeSourceEntry> = [{
+        entry: { path: '图库/a.jpg', kind: 'file', size: 8, sha256: '0'.repeat(64) },
+        path: '/staging/图库/a.jpg',
+      }]
+      const tree: TreeSource = {
+        transferId: 'group-0-shared',
+        rootName: '图库',
+        entries,
+        manifestText: '{}',
+        manifestSha256: 'a'.repeat(64),
+        totalSize: 8,
+        fileCount: 1,
+        version: 1,
+      }
+
+      const rebound = rebindTreeSource(tree, 'group-0-0')
+
+      expect(rebound === tree).assertFalse()
+      expect(rebound.transferId).assertEqual('group-0-0')
+      expect(rebound.entries === entries).assertTrue()
+      expect(rebound.totalSize).assertEqual(8)
+      expect(rebound.fileCount).assertEqual(1)
+      const manifest = parseTreeManifest(rebound.manifestText)
+      expect(manifest.transferId).assertEqual('group-0-0')
+      expect(manifest.rootName).assertEqual('图库')
+      expect(manifest.entries.length).assertEqual(1)
+      expect(manifest.entries[0].sha256).assertEqual('0'.repeat(64))
+      // 清单内容变了，哈希必须跟着变，否则接收端校验失败。
+      expect(rebound.manifestSha256 === tree.manifestSha256).assertFalse()
+      expect(rebound.manifestSha256.length).assertEqual(64)
+      // 同一 ID 重绑定时必须原样返回，避免发送路径重复重算。
+      expect(rebindTreeSource(rebound, 'group-0-0') === rebound).assertTrue()
+    })
+
+    it('keeps tree-v2 structural manifests hash-free and version-stable', 0, () => {
+      const entries: Array<TreeSourceEntry> = [
+        { entry: { path: '图库', kind: 'directory', size: 0 }, path: '/staging/图库' },
+        { entry: { path: '图库/a.jpg', kind: 'file', size: 8 }, path: '/staging/图库/a.jpg' },
+      ]
+      const tree: TreeSource = {
+        transferId: 'group-1-shared',
+        rootName: '图库',
+        entries,
+        manifestText: '{}',
+        manifestSha256: 'b'.repeat(64),
+        totalSize: 8,
+        fileCount: 1,
+        version: 2,
+      }
+
+      const rebound = rebindTreeSource(tree, 'group-1-0')
+      expect(rebound.version).assertEqual(2)
+      const manifest = parseTreeManifest(rebound.manifestText)
+      expect(manifest.transferId).assertEqual('group-1-0')
+      expect(manifest.entries[1].sha256 === undefined).assertTrue()
+      // 结构清单在 tree-v2 下允许没有逐文件哈希。
+      validateTreeManifest(manifest, false)
+      expect(() => validateTreeManifest(manifest, true)).assertThrowError('目录树文件条目缺少 SHA-256')
+    })
+
+    it('authenticates and rejects tampered tree-v2 entry digests', 0, () => {
+      const secret = 'cd'.repeat(32)
+      const digest = '1'.repeat(64)
+      const trailer = authenticateTreeEntry(secret, 'transfer-v2', 7, '图库/a.jpg', 8, digest)
+      const text = treeEntryAuthenticationText('transfer-v2', 7, '图库/a.jpg', 8, digest)
+      expect(text.length > 0).assertTrue()
+      expect(encodeTreeEntryResult('transfer-v2', 7, digest).type).assertEqual('tree_entry')
+      expect(trailer.signature !== undefined).assertTrue()
+      expect(verifyTreeEntryAuthentication(trailer, 'transfer-v2', '图库/a.jpg', 8, secret)).assertTrue()
+      const tampered: TreeEntryResult = {
+        type: 'tree_entry',
+        transferId: 'transfer-v2',
+        index: 7,
+        sha256: '2'.repeat(64),
+        signature: trailer.signature,
+      }
+      expect(verifyTreeEntryAuthentication(tampered, 'transfer-v2', '图库/a.jpg', 8, secret)).assertFalse()
     })
 
     it('keeps folder semantics when picker preparation fails', 0, async () => {

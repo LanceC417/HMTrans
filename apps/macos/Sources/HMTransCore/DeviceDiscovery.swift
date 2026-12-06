@@ -20,6 +20,8 @@ public struct DeviceInfo: Codable, Hashable, Identifiable, Sendable {
     public let screenCastPort: UInt16?
     public let screenCastProtocolVersion: String?
     public let screenCastCapabilities: [String]?
+    /// 文件传输能力列表。旧版本不广播该字段，发送端必须回退到 zip 分支。
+    public let transferCapabilities: [String]?
 
     public init(
         app: String = "HMTrans",
@@ -35,7 +37,8 @@ public struct DeviceInfo: Codable, Hashable, Identifiable, Sendable {
         acknowledgedDeviceId: String? = nil,
         screenCastPort: UInt16? = nil,
         screenCastProtocolVersion: String? = nil,
-        screenCastCapabilities: [String]? = nil
+        screenCastCapabilities: [String]? = nil,
+        transferCapabilities: [String]? = nil
     ) {
         self.app = app
         self.version = version
@@ -51,6 +54,12 @@ public struct DeviceInfo: Codable, Hashable, Identifiable, Sendable {
         self.screenCastPort = screenCastPort
         self.screenCastProtocolVersion = screenCastProtocolVersion
         self.screenCastCapabilities = screenCastCapabilities
+        self.transferCapabilities = transferCapabilities
+    }
+
+    /// 对端是否声明支持目录树直传。未声明时必须走 zip 归档分支。
+    public var supportsDirectoryTree: Bool {
+        transferCapabilities?.contains(hmTransTreeCapability) ?? false
     }
 }
 
@@ -122,12 +131,13 @@ public final class DiscoveryService: @unchecked Sendable {
     }
 
     /// 向已保存地址发送带身份信息的发现信标。TCP 可达性无法证明身份，不能单独作为已连接依据。
-    public func probe(address: String) {
+    public func probe(address: String) throws {
         lock.lock()
         let fd = socketFd
         let canSend = running && fd >= 0
         lock.unlock()
-        guard canSend, isUsableIPv4(address) else { return }
+        guard canSend else { throw HMTransError.system("UDP 发现服务未运行") }
+        guard isUsableIPv4(address) else { throw HMTransError.usage("无效的发现地址：\(address)") }
         let info = DeviceInfo(
             deviceName: deviceName,
             platform: platform,
@@ -138,10 +148,11 @@ public final class DiscoveryService: @unchecked Sendable {
             identityFingerprint: identityFingerprint,
             screenCastPort: screenCastPort,
             screenCastProtocolVersion: screenCastProtocolVersion,
-            screenCastCapabilities: ["receive-h264", "multi-cast-2", "network-test-v1"]
+            screenCastCapabilities: ["receive-h264", "multi-cast-2", "network-test-v1"],
+            transferCapabilities: [hmTransTreeCapability, hmTransStreamingTreeCapability, hmTransTreeDedupCapability]
         )
-        guard let data = try? JSONEncoder().encode(info) else { return }
-        try? sendDatagram(fd: fd, data: data, address: address, port: discoveryPort)
+        let data = try JSONEncoder().encode(info)
+        try sendDatagram(fd: fd, data: data, address: address, port: discoveryPort)
     }
 
     private func isRunning(fd: Int32) -> Bool {
@@ -163,7 +174,8 @@ public final class DiscoveryService: @unchecked Sendable {
                     identityFingerprint: identityFingerprint,
                     screenCastPort: screenCastPort,
                     screenCastProtocolVersion: screenCastProtocolVersion,
-                    screenCastCapabilities: ["receive-h264", "multi-cast-2", "network-test-v1"]
+                    screenCastCapabilities: ["receive-h264", "multi-cast-2", "network-test-v1"],
+                    transferCapabilities: [hmTransTreeCapability, hmTransStreamingTreeCapability, hmTransTreeDedupCapability]
                 )
                 let data = try JSONEncoder().encode(info)
                 try sendBroadcasts(fd: fd, data: data, port: discoveryPort)
@@ -210,7 +222,8 @@ public final class DiscoveryService: @unchecked Sendable {
                         acknowledgedDeviceId: device.acknowledgedDeviceId,
                         screenCastPort: device.screenCastPort,
                         screenCastProtocolVersion: device.screenCastProtocolVersion,
-                        screenCastCapabilities: device.screenCastCapabilities
+                        screenCastCapabilities: device.screenCastCapabilities,
+                        transferCapabilities: device.transferCapabilities
                     )
                 }
                 onDevice(device)
@@ -242,13 +255,21 @@ public final class DiscoveryService: @unchecked Sendable {
             acknowledgedDeviceId: deviceId,
             screenCastPort: screenCastPort,
             screenCastProtocolVersion: screenCastProtocolVersion,
-            screenCastCapabilities: ["receive-h264", "multi-cast-2", "network-test-v1"]
+            screenCastCapabilities: ["receive-h264", "multi-cast-2", "network-test-v1"],
+            transferCapabilities: [hmTransTreeCapability, hmTransStreamingTreeCapability, hmTransTreeDedupCapability]
         )
         guard let data = try? JSONEncoder().encode(info) else { return }
+        // 广播优先：部分手机 VPN/系统策略会拒绝局域网 UDP 单播，但仍能收到广播。
+        // 回执里带 acknowledgedDeviceId，只有目标设备会把它当作双向确认。
+        do {
+            try sendBroadcasts(fd: fd, data: data, port: discoveryPort)
+        } catch {
+            discoveryLog.error("Acknowledgement broadcast failed peer=\(deviceId, privacy: .public): \(String(describing: error), privacy: .public)")
+        }
         do {
             try sendDatagram(fd: fd, data: data, address: address, port: discoveryPort)
         } catch {
-            discoveryLog.error("Acknowledgement failed peer=\(deviceId, privacy: .public): \(String(describing: error), privacy: .public)")
+            discoveryLog.error("Acknowledgement unicast failed peer=\(deviceId, privacy: .public) address=\(address, privacy: .public): \(String(describing: error), privacy: .public)")
         }
     }
 }

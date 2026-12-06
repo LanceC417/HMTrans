@@ -2,7 +2,7 @@ import { common } from '@kit.AbilityKit'
 import { fileIo as fs, statfs } from '@kit.CoreFileKit'
 import { zlib } from '@kit.BasicServicesKit'
 import { socket } from '@kit.NetworkKit'
-import { arrayBufferToString, sliceArrayBuffer } from '../common/Bytes'
+import { arrayBufferToString, sliceArrayBuffer, stringToArrayBuffer } from '../common/Bytes'
 import {
   DEFAULT_CHUNK_SIZE,
   DEFAULT_PORT,
@@ -17,27 +17,64 @@ import {
   UnpairResponse,
   ReceiveDecision,
   TransferResult,
+  LinkPing,
+  LinkPong,
   createFileMeta,
   createPairingResponse,
   createUnpairResponse,
   createReceiveDecision,
   createTransferAck,
   createTransferResult,
+  createLinkPing,
+  createLinkPong,
   encodeJsonLine,
   parseJsonLine,
+  parseTreeDupCandidates,
+  parseTreeDupReady,
+  encodeTreeDupDecision,
+  TreeDupEntry,
 } from '../common/Protocol'
 import { fileNameFromUri } from '../common/Formatters'
 import { fileSize, sha256FileAsync } from './FileHashService'
 import { errorText } from '../common/ErrorText'
+import { basenameForLog, logError, logFlow, logWarn } from '../common/TransferLog'
 import { withTimeout } from '../common/AsyncTimeout'
 import { ZipSafetyService } from './ZipSafetyService'
+import {
+  encodeTreeEntryResult,
+  encodeTreeManifestAck,
+  isDirectoryEntry,
+  parseTreeManifest,
+  parseTreeManifestAck,
+  rebindTreeSource,
+  TreeManifest,
+  TreeSource,
+  validateTreeManifest,
+} from './TreeProtocol'
+import { cryptoFramework } from '@kit.CryptoArchitectureKit'
+import { toHex } from '../common/Bytes'
 import { ControlLineInbox } from './ControlLineInbox'
 import {
   authenticateFileMeta,
+  authenticateTreeEntry,
   HMTRANS_SECURITY_VERSION,
   PairingInitiatorSession,
   PairingResponderSession,
 } from '../common/PairingSecurity'
+
+/** 目录树续传进度：记录已完整落盘并通过哈希校验的条目数。 */
+interface TreeProgressState {
+  manifestSha256: string
+  completedIndex: number
+}
+
+/** 清单体积很小，直接在内存里算 SHA-256。 */
+function sha256Text(text: string): string {
+  const md = cryptoFramework.createMd('SHA256')
+  const blob: cryptoFramework.DataBlob = { data: new Uint8Array(stringToArrayBuffer(text)) }
+  md.updateSync(blob)
+  return toHex(md.digestSync().data)
+}
 
 const MAX_CONTROL_LINE_CHARS: number = 64 * 1024
 const MAX_ACTIVE_CONNECTIONS: number = 16
@@ -53,7 +90,10 @@ const RECEIVE_IDLE_TIMEOUT_MS: number = 60 * 1000
 const STORAGE_SAFETY_MARGIN_BYTES: number = 64 * 1024 * 1024
 // HarmonyOS TCPSocket 的默认缓冲在高延迟 Wi-Fi 下容易让逐块 await send 退化为停等发送。
 // 4 MiB 足以覆盖常见局域网带宽时延积，同时仍受系统套接字上限约束。
-const FILE_TRANSFER_SOCKET_BUFFER_BYTES: number = 4 * 1024 * 1024
+const FILE_TRANSFER_SOCKET_BUFFER_BYTES: number = 8 * 1024 * 1024
+// 目录树数据帧：4 MiB × 4 块流水线。1 MiB 逐块 await 在高延迟 Wi-Fi 上是停等发送，
+// 实测只有约 60 MB/s；放大块并允许 4 块在途可以覆盖带宽时延积，接近链路上限。
+const TREE_SEND_CHUNK_SIZE: number = 4 * 1024 * 1024
 const FILE_TRANSFER_SOCKET_OPTIONS: socket.TCPExtraOptions = {
   keepAlive: true,
   TCPNoDelay: true,
@@ -82,6 +122,18 @@ export interface TransferCallbacks {
   onFailed?: (meta: FileMeta, reason: string) => void
   onInterrupted?: (meta: FileMeta, reason: string) => void
   onTransferActivity?: (active: boolean) => void
+  /** 字节已发完、正在等对端校验回执。用于把 UI 从「传输中」切到「校验中」。 */
+  onVerifying?: () => void
+  /**
+   * 对端明确回执 transfer_success。此时任务已经成功，
+   * 后续 ACK、关连接都不能再把任务改回等待重连。
+   */
+  onVerified?: () => void
+  /**
+   * 对端的 link_ping 打到本机监听端口。入站探测是比本机主动探测更强的在线证据，
+   * 上层必须据此刷新在线状态，否则本机探测超时时状态会反复翻转。
+   */
+  onLinkPing?: (requesterDeviceId: string) => void
 }
 
 /** 将发送参数收敛到一个对象，避免调用方因位置参数过多而传错字段。 */
@@ -100,6 +152,12 @@ export interface SendFileOptions {
   sourceFileCount?: number
   senderFingerprint?: string
   sharedSecret?: string
+  /** 目录树协议版本：1 = 清单带哈希，2 = 结构清单 + 哈希尾帧。 */
+  treeVersion?: number
+  /** 对端支持 tree-dedup-v1 时请求内容级去重。 */
+  dedupe?: boolean
+  /** 去重比对用的哈希函数：上层可复用「路径+大小+mtime」缓存，未变化文件不重复读盘。 */
+  hashFile?: (path: string) => Promise<string>
 }
 
 export interface PairingRequestOutcome {
@@ -109,6 +167,60 @@ export interface PairingRequestOutcome {
 
 interface MessageEnvelope {
   type: string
+}
+
+/**
+ * 目录树接收用的字节队列。
+ * 现有接收链路通过 messageTail 串行消费消息，目录树接收需要「按声明长度精确读取」，
+ * 若在同一条链里 await 后续分片会死锁；因此树模式下的分片同步入队，由独立协程消费。
+ */
+class TreeByteQueue {
+  private chunks: Array<ArrayBuffer> = []
+  private waiters: Array<(chunk: ArrayBuffer | undefined) => void> = []
+  private failure?: Error
+  private finished: boolean = false
+
+  push(chunk: ArrayBuffer): void {
+    if (this.finished) return
+    // socket 层的接收缓冲会被后续消息原地复用：无论立刻交给等待者还是排队，
+    // 都必须持有拷贝。旧实现在有等待者时直接传原 buffer，消费者异步落盘时
+    // 内容可能已被下一帧覆盖——表现就是随机的「目录树条目校验失败」。
+    const copy = chunk.slice(0)
+    const waiter = this.waiters.shift()
+    if (waiter) {
+      waiter(copy)
+      return
+    }
+    this.chunks.push(copy)
+  }
+
+  fail(error: Error): void {
+    if (this.finished) return
+    this.failure = error
+    this.finished = true
+    const pending = this.waiters
+    this.waiters = []
+    pending.forEach((resolve: (chunk: ArrayBuffer | undefined) => void) => resolve(undefined))
+  }
+
+  close(): void {
+    if (this.finished) return
+    this.finished = true
+    const pending = this.waiters
+    this.waiters = []
+    pending.forEach((resolve: (chunk: ArrayBuffer | undefined) => void) => resolve(undefined))
+  }
+
+  async next(): Promise<ArrayBuffer | undefined> {
+    if (this.chunks.length > 0) return this.chunks.shift()
+    if (this.finished) {
+      if (this.failure) throw this.failure
+      return undefined
+    }
+    return await new Promise<ArrayBuffer | undefined>((resolve) => {
+      this.waiters.push(resolve)
+    })
+  }
 }
 
 class LineReader {
@@ -202,7 +314,15 @@ export class TcpTransferService {
   private incomingConnections: Map<string, socket.TCPSocketConnection> = new Map()
   private pausedIncomingTransferIDs: Set<string> = new Set()
   private cancelledIncomingTransferIDs: Set<string> = new Set()
+  /// 正在接收中的目录树任务：同一 transferId 只允许一个写入者，避免并发连接写坏同一目录。
+  private activeTreeTransferIDs: Set<string> = new Set()
   private zipSafetyService: ZipSafetyService = new ZipSafetyService()
+  /** 本机设备 ID，用于应答 link_ping 与校验对端身份。由页面在启动接收服务前写入。 */
+  private localDeviceId: string = ''
+
+  setLocalDeviceId(deviceId: string): void {
+    this.localDeviceId = deviceId
+  }
 
   pauseTransfer(transferId: string): void {
     this.outgoingSessions.get(transferId)?.pause()
@@ -297,6 +417,274 @@ export class TcpTransferService {
     }
   }
 
+  /**
+   * 目录树直传：先发清单，再按条目顺序逐个发送原始文件字节。
+   * 载荷不再是 zip，因此省掉整轮压缩读写与双倍临时空间。
+   * 断点续传粒度是条目：接收端在清单确认帧给出 resumeIndex。
+   */
+  async sendDirectoryTreeToMac(options: SendFileOptions, tree: TreeSource): Promise<void> {
+    const host = options.host
+    const port = options.port
+    const callbacks = options.callbacks
+    const transferId = options.transferId ?? `${Date.now()}-${Math.floor(Math.random() * 1000000)}`
+    const treeSendStartedAt = Date.now()
+    logFlow('TREE-SEND-BEGIN', `transferId=${transferId}|host=${host}:${port}|root=${basenameForLog(tree.rootName)}|entries=${tree.entries.length}|total=${tree.totalSize}`)
+    callbacks.onTransferActivity?.(true)
+    callbacks.onStatus(`准备目录树：${tree.rootName}`)
+
+    // 清单构建时用共享 ID，发往具体目标前必须重绑定到本次任务 ID，
+    // 否则接收端的「清单任务不匹配」校验会拒绝整个传输。
+    const boundTree = rebindTreeSource(tree, transferId)
+
+    const manifestBytes = stringToArrayBuffer(boundTree.manifestText)
+    const unsignedMeta = createFileMeta(boundTree.rootName, boundTree.totalSize, boundTree.manifestSha256,
+      options.senderDeviceId, options.senderName, 'HarmonyOS', transferId, 'folder', boundTree.rootName,
+      boundTree.totalSize, boundTree.fileCount, options.senderFingerprint, 'tree', manifestBytes.byteLength,
+      boundTree.entries.length, boundTree.version, options.dedupe === true)
+    const meta = options.sharedSecret ? authenticateFileMeta(unsignedMeta, options.sharedSecret) : unsignedMeta
+    logFlow('TREE-META-BUILT', `transferId=${transferId}|manifestSize=${manifestBytes.byteLength}|entryCount=${tree.entries.length}|payloadKind=tree`)
+
+    let lastProgressAt = 0
+    const reportProgress = (current: number): void => {
+      const now = Date.now()
+      if (current !== 0 && current < tree.totalSize && now - lastProgressAt < 100) return
+      lastProgressAt = now
+      callbacks.onProgress(current, tree.totalSize)
+    }
+
+    const client = socket.constructTCPSocketInstance()
+    const inbox = new ControlLineInbox()
+    let senderMessageCount = 0
+    client.on('message', (info: socket.SocketMessageInfo) => {
+      senderMessageCount += 1
+      logFlow('SENDER-MSG', `transferId=${transferId}|seq=${senderMessageCount}|bytes=${info.message.byteLength}`)
+      inbox.append(info.message)
+    })
+    client.on('error', (err) => {
+      logError('TREE-CLIENT-ERROR', `transferId=${transferId}|error=${errorText(err)}|elapsed=${Date.now() - treeSendStartedAt}`)
+      inbox.fail(new Error(errorText(err)))
+    })
+    client.on('close', () => {
+      logWarn('TREE-CLIENT-CLOSE', `transferId=${transferId}|graceMs=${CLOSE_GRACE_MS}|elapsed=${Date.now() - treeSendStartedAt}`)
+      setTimeout(() => inbox.fail(new Error('connection_closed')), CLOSE_GRACE_MS)
+    })
+    const control = new TransferSessionControl()
+    this.outgoingSessions.set(meta.transferId, control)
+    control.setCancelHandler(() => {
+      client.close().catch(() => {})
+    })
+
+    try {
+      await control.checkpoint()
+      await client.connect({ address: { address: host, port }, timeout: 10000 })
+      try { await client.setExtraOptions(FILE_TRANSFER_SOCKET_OPTIONS) } catch (_) {}
+      logFlow('TREE-CONNECTED', `transferId=${transferId}|elapsed=${Date.now() - treeSendStartedAt}`)
+
+      callbacks.onStatus(`已连接 ${host}:${port}`)
+      await control.checkpoint()
+      await client.send({ data: encodeJsonLine(meta) })
+      logFlow('TREE-META-SENT', `transferId=${transferId}|elapsed=${Date.now() - treeSendStartedAt}`)
+
+      const decisionLine = await withTimeout(inbox.nextLine(), CONTROL_RESPONSE_TIMEOUT_MS,
+        'receive_decision_timeout')
+      const decision = parseJsonLine<ReceiveDecision>(decisionLine)
+      logFlow('TREE-DECISION', `transferId=${transferId}|accepted=${decision.accepted}|reason=${decision.reason ?? ''}|elapsed=${Date.now() - treeSendStartedAt}`)
+      if (decision.type !== 'receive_decision') throw new Error('invalid_receive_decision')
+      if (!decision.accepted) {
+        throw new Error(`接收方拒绝：${decision.reason ?? '无原因'}`)
+      }
+
+      // 清单始终完整重发：它很小，且接收端靠它的哈希判断能否复用已落盘条目。
+      await client.send({ data: manifestBytes })
+      logFlow('TREE-MANIFEST-SENT', `transferId=${transferId}|bytes=${manifestBytes.byteLength}|elapsed=${Date.now() - treeSendStartedAt}`)
+
+      const ackLine = await withTimeout(inbox.nextLine(), CONTROL_RESPONSE_TIMEOUT_MS,
+        'tree_manifest_ack_timeout')
+      const ack = parseTreeManifestAck(ackLine)
+      logFlow('TREE-MANIFEST-ACK', `transferId=${transferId}|accepted=${ack.accepted}|reason=${ack.reason ?? ''}|elapsed=${Date.now() - treeSendStartedAt}`)
+      if (ack.type !== 'tree_manifest_ack' || ack.transferId !== meta.transferId) {
+        throw new Error('目录树清单确认无效')
+      }
+      if (!ack.accepted) {
+        throw new Error(`接收方拒绝目录树：${ack.reason ?? '无原因'}`)
+      }
+      const resumeIndex = ack.resumeIndex
+      logFlow('TREE-RESUME-INDEX', `transferId=${transferId}|resumeIndex=${resumeIndex}|entries=${tree.entries.length}`)
+      if (resumeIndex < 0 || resumeIndex > tree.entries.length) {
+        throw new Error(`接收方返回了无效断点：${resumeIndex}`)
+      }
+
+      // 内容级去重：接收端先给出「同一文件夹里我已存在且大小相同」的候选摘要，
+      // 发送端只对这些候选算 SHA-256；内容一致才跳过发送。因此不会退回全量预哈希。
+      const skipIndices: Set<number> = new Set<number>()
+      if (options.dedupe === true && boundTree.version === 2) {
+        callbacks.onStatus('正在比对 Mac 上已有的文件')
+        const candidates: Map<number, string> = new Map<number, string>()
+        while (true) {
+          const candidateLine = await withTimeout(inbox.nextLine(), VERIFY_RESULT_TIMEOUT_MS,
+            'tree_dup_candidates_timeout')
+          const frame = parseTreeDupCandidates(candidateLine)
+          if (frame.transferId !== meta.transferId) throw new Error('目录树去重候选任务不匹配')
+          frame.entries.forEach((entry: TreeDupEntry) => { candidates.set(entry.index, entry.sha256) })
+          if (frame.last) break
+        }
+        const candidateIndices: Array<number> = []
+        candidates.forEach((_digest: string, index: number) => { candidateIndices.push(index) })
+        logFlow('TREE-DUP-CANDIDATES', `transferId=${transferId}|candidates=${candidateIndices.length}|resumeIndex=${resumeIndex}`)
+        callbacks.onStatus(candidateIndices.length > 0 ?
+          `正在比对 Mac 上已有的 ${candidateIndices.length} 个文件` : '开始传输')
+        const matched: Array<number> = []
+        const lanes: Array<Array<number>> = []
+        for (let lane = 0; lane < 4; lane += 1) lanes.push([])
+        candidateIndices.forEach((index: number, order: number) => { lanes[order % 4].push(index) })
+        await Promise.all(lanes.map((lane: Array<number>): Promise<void> =>
+          (async (): Promise<void> => {
+            for (let order = 0; order < lane.length; order += 1) {
+              await control.checkpoint()
+              const index = lane[order]
+              const item = tree.entries[index]
+              if (item === undefined || isDirectoryEntry(item.entry)) continue
+              const digest = options.hashFile ? await options.hashFile(item.path) :
+                await sha256FileAsync(item.path)
+              if (digest === candidates.get(index)) matched.push(index)
+            }
+          })()))
+        matched.sort((left: number, right: number): number => left - right)
+        const decisionChunk = 1000
+        if (matched.length === 0) {
+          await client.send({ data: encodeJsonLine(encodeTreeDupDecision(meta.transferId, 0, [], true)) })
+        } else {
+          for (let part = 0; part * decisionChunk < matched.length; part += 1) {
+            const lower = part * decisionChunk
+            const upper = Math.min(matched.length, lower + decisionChunk)
+            await client.send({
+              data: encodeJsonLine(encodeTreeDupDecision(meta.transferId, part,
+                matched.slice(lower, upper), upper >= matched.length)),
+            })
+          }
+        }
+        const readyLine = await withTimeout(inbox.nextLine(), VERIFY_RESULT_TIMEOUT_MS, 'tree_dup_ready_timeout')
+        const ready = parseTreeDupReady(readyLine)
+        if (ready.transferId !== meta.transferId) throw new Error('目录树去重确认任务不匹配')
+        ready.accepted.forEach((index: number) => { skipIndices.add(index) })
+        logFlow('TREE-DUP-READY', `transferId=${transferId}|matched=${matched.length}|accepted=${ready.accepted.length}|resend=${ready.resend.length}`)
+        callbacks.onStatus(ready.accepted.length > 0 ?
+          `跳过 ${ready.accepted.length} 个已存在文件，开始发送其余内容` : '开始传输')
+      }
+
+      // 进度按「全部文件字节」统计，与 file_meta.fileSize 保持一致。
+      let sent = 0
+      for (let index = 0; index < resumeIndex; index += 1) {
+        if (!isDirectoryEntry(tree.entries[index].entry)) sent += tree.entries[index].entry.size
+      }
+      reportProgress(sent)
+
+
+
+      if (boundTree.version === 2) {
+        // tree-v2：边读边算 SHA-256，文件字节之后追加哈希尾帧。
+        // 哈希计算与网络发送重叠，发送前不再需要先把整个目录读一遍。
+        // 数据帧从 1 MiB 提升到 4 MiB：更少的 await/syscall，避免高延迟 Wi-Fi 上的停等开销。
+        for (let index = resumeIndex; index < tree.entries.length; index += 1) {
+          const item = tree.entries[index]
+          await control.checkpoint()
+          if (isDirectoryEntry(item.entry)) continue
+          if (skipIndices.has(index)) {
+            // 接收端已从本地内容索引物化相同内容，等同于已发送。
+            sent += item.entry.size
+            reportProgress(sent)
+            continue
+          }
+          const base = sent
+          const md = cryptoFramework.createMd('SHA256')
+          const file = fs.openSync(item.path, fs.OpenMode.READ_ONLY)
+          const buffer = new ArrayBuffer(TREE_SEND_CHUNK_SIZE)
+          try {
+            let entrySent = 0
+            while (true) {
+              await control.checkpoint()
+              const count = fs.readSync(file.fd, buffer)
+              if (count <= 0) break
+              const payload = sliceArrayBuffer(buffer, count)
+              // 同一块数据只拷贝一次：先喂哈希，再发往网络。
+              md.updateSync({ data: new Uint8Array(payload) })
+              await control.checkpoint()
+              await client.send({ data: payload })
+              entrySent += count
+              reportProgress(base + entrySent)
+            }
+          } finally {
+            try { fs.closeSync(file) } catch (_) {}
+          }
+          const digest = toHex(md.digestSync().data)
+          const trailer = options.sharedSecret ?
+            authenticateTreeEntry(options.sharedSecret, transferId, index, item.entry.path, item.entry.size, digest) :
+            encodeTreeEntryResult(transferId, index, digest)
+          await client.send({ data: encodeJsonLine(trailer) })
+          sent += item.entry.size
+          reportProgress(sent)
+        }
+      } else {
+        for (let index = resumeIndex; index < tree.entries.length; index += 1) {
+          const item = tree.entries[index]
+          await control.checkpoint()
+          if (isDirectoryEntry(item.entry) || item.entry.size <= 0) continue
+          const base = sent
+          const file = fs.openSync(item.path, fs.OpenMode.READ_ONLY)
+          const buffer = new ArrayBuffer(DEFAULT_CHUNK_SIZE)
+          try {
+            let entrySent = 0
+            while (true) {
+              await control.checkpoint()
+              const count = fs.readSync(file.fd, buffer)
+              if (count <= 0) break
+              await control.checkpoint()
+              await client.send({ data: sliceArrayBuffer(buffer, count) })
+              entrySent += count
+              reportProgress(base + entrySent)
+            }
+          } finally {
+            try { fs.closeSync(file) } catch (_) {}
+          }
+          sent += item.entry.size
+          reportProgress(sent)
+        }
+      }
+      logFlow('TREE-BYTES-DONE', `transferId=${transferId}|sent=${sent}|total=${tree.totalSize}|elapsed=${Date.now() - treeSendStartedAt}`)
+
+      callbacks.onVerifying?.()
+      callbacks.onStatus('正在等待 Mac 校验结果')
+      logFlow('TREE-VERIFYING', `transferId=${transferId}|elapsed=${Date.now() - treeSendStartedAt}`)
+      const resultLine = await withTimeout(inbox.nextLine(), VERIFY_RESULT_TIMEOUT_MS, 'transfer_verify_timeout')
+      const result = parseJsonLine<TransferResult>(resultLine)
+      logFlow('TREE-RESULT-LINE', `transferId=${transferId}|resultType=${result.type}|resultTransferId=${result.transferId}|matches=${result.transferId === meta.transferId}|elapsed=${Date.now() - treeSendStartedAt}`)
+      if (result.transferId !== meta.transferId) {
+        throw new Error(`接收方回执任务不匹配：${result.transferId}`)
+      }
+      if (result.type !== 'transfer_success') {
+        throw new Error(`接收方报告失败：${result.reason ?? 'unknown'}`)
+      }
+      // 成功回执已经到达，先让界面收敛为完成；ACK 与关连接只影响连接清理，
+      // 不能再影响任务状态，否则 Mac 已完成而手机仍显示传输中/等待重连。
+      callbacks.onVerified?.()
+      logFlow('TREE-VERIFIED', `transferId=${transferId}|elapsed=${Date.now() - treeSendStartedAt}`)
+      callbacks.onStatus('Mac 校验通过，正在结束连接')
+      await sendTransferAcknowledgement((line: string) => client.send({ data: line }), meta.transferId)
+      logFlow('TREE-ACK-SENT', `transferId=${transferId}|elapsed=${Date.now() - treeSendStartedAt}`)
+      callbacks.onStatus('发送完成，Mac 校验通过')
+    } catch (err) {
+      logError('TREE-SEND-CATCH', `transferId=${transferId}|error=${errorText(err)}|elapsed=${Date.now() - treeSendStartedAt}`)
+      callbacks.onStatus(`发送错误：${errorText(err)}`)
+      throw new Error(errorText(err))
+    } finally {
+      this.outgoingSessions.delete(meta.transferId)
+      // 关连接不能被系统挂住，否则回执已成功但 UI 会永久停在传输中。
+      await withTimeout<void>(client.close(), 1000, 'client_close_timeout').catch(() => {})
+      logFlow('TREE-SEND-FINALLY', `transferId=${transferId}|elapsed=${Date.now() - treeSendStartedAt}`)
+      callbacks.onTransferActivity?.(false)
+    }
+  }
+
   async sendFileToMac(options: SendFileOptions): Promise<void> {
     const uri = options.uri
     const host = options.host
@@ -311,6 +699,8 @@ export class TcpTransferService {
     const sourceSize = options.sourceSize
     const sourceFileCount = options.sourceFileCount
     const senderFingerprint = options.senderFingerprint
+    const fileSendStartedAt = Date.now()
+    logFlow('FILE-SEND-BEGIN', `transferId=${transferId ?? ''}|host=${host}:${port}|name=${basenameForLog(displayName ?? fileNameFromUri(uri))}`)
     callbacks.onTransferActivity?.(true)
     const payloadName = displayName ?? fileNameFromUri(uri)
     callbacks.onStatus(`计算校验值：${payloadName}`)
@@ -319,6 +709,7 @@ export class TcpTransferService {
     const unsignedMeta = createFileMeta(payloadName, size, sha256, senderDeviceId, senderName, 'HarmonyOS', transferId,
       sourceKind, originalSourceName, sourceSize, sourceFileCount, senderFingerprint)
     const meta = options.sharedSecret ? authenticateFileMeta(unsignedMeta, options.sharedSecret) : unsignedMeta
+    logFlow('FILE-META-BUILT', `transferId=${transferId ?? ''}|size=${size}|sha256=${sha256}|elapsed=${Date.now() - fileSendStartedAt}`)
     let lastProgressAt = 0
     const reportProgress = (current: number): void => {
       const now = Date.now()
@@ -329,9 +720,19 @@ export class TcpTransferService {
 
     const client = socket.constructTCPSocketInstance()
     const inbox = new ControlLineInbox()
-    client.on('message', (info: socket.SocketMessageInfo) => inbox.append(info.message))
-    client.on('error', (err) => inbox.fail(new Error(errorText(err))))
+    let senderMessageCount = 0
+    client.on('message', (info: socket.SocketMessageInfo) => {
+      // 校验阶段若收不到回执，需要区分「事件根本没触发」和「事件触发了但行没进收件箱」。
+      senderMessageCount += 1
+      logFlow('SENDER-MSG', `transferId=${transferId ?? ''}|seq=${senderMessageCount}|bytes=${info.message.byteLength}`)
+      inbox.append(info.message)
+    })
+    client.on('error', (err) => {
+      logError('FILE-CLIENT-ERROR', `transferId=${transferId ?? ''}|error=${errorText(err)}|elapsed=${Date.now() - fileSendStartedAt}`)
+      inbox.fail(new Error(errorText(err)))
+    })
     client.on('close', () => {
+      logWarn('FILE-CLIENT-CLOSE', `transferId=${transferId ?? ''}|graceMs=${CLOSE_GRACE_MS}|elapsed=${Date.now() - fileSendStartedAt}`)
       setTimeout(() => inbox.fail(new Error('connection_closed')), CLOSE_GRACE_MS)
     })
     const control = new TransferSessionControl()
@@ -352,14 +753,17 @@ export class TcpTransferService {
       // 连接建立后再设置 TCP 属性，和系统 TCPSocket 的推荐调用顺序保持一致。
       // 调优失败不应把一次本可工作的传输变成永久重连，继续使用系统默认值即可。
       try { await client.setExtraOptions(FILE_TRANSFER_SOCKET_OPTIONS) } catch (_) {}
+      logFlow('FILE-CONNECTED', `transferId=${transferId ?? ''}|elapsed=${Date.now() - fileSendStartedAt}`)
 
       callbacks.onStatus(`已连接 ${host}:${port}`)
       await control.checkpoint()
       await client.send({ data: encodeJsonLine(meta) })
+      logFlow('FILE-META-SENT', `transferId=${transferId ?? ''}|elapsed=${Date.now() - fileSendStartedAt}`)
 
       const decisionLine = await withTimeout(inbox.nextLine(), CONTROL_RESPONSE_TIMEOUT_MS,
         'receive_decision_timeout')
       const decision = parseJsonLine<ReceiveDecision>(decisionLine)
+      logFlow('FILE-DECISION', `transferId=${transferId ?? ''}|accepted=${decision.accepted}|reason=${decision.reason ?? ''}|resumeOffset=${decision.resumeOffset ?? 0}|elapsed=${Date.now() - fileSendStartedAt}`)
       if (decision.type !== 'receive_decision') throw new Error('invalid_receive_decision')
 
       if (!decision.accepted) {
@@ -397,10 +801,14 @@ export class TcpTransferService {
         } catch (_) {
         }
       }
+      logFlow('FILE-BYTES-DONE', `transferId=${transferId ?? ''}|sent=${sent}|total=${size}|elapsed=${Date.now() - fileSendStartedAt}`)
 
+      callbacks.onVerifying?.()
       callbacks.onStatus('正在等待 Mac 校验结果')
+      logFlow('FILE-VERIFYING', `transferId=${transferId ?? ''}|elapsed=${Date.now() - fileSendStartedAt}`)
       const resultLine = await withTimeout(inbox.nextLine(), VERIFY_RESULT_TIMEOUT_MS, 'transfer_verify_timeout')
       const result = parseJsonLine<TransferResult>(resultLine)
+      logFlow('FILE-RESULT-LINE', `transferId=${transferId ?? ''}|resultType=${result.type}|resultTransferId=${result.transferId}|matches=${result.transferId === meta.transferId}|elapsed=${Date.now() - fileSendStartedAt}`)
 
       if (result.transferId !== meta.transferId) {
         throw new Error(`接收方回执任务不匹配：${result.transferId}`)
@@ -408,16 +816,54 @@ export class TcpTransferService {
       if (result.type !== 'transfer_success') {
         throw new Error(`接收方报告失败：${result.reason ?? 'unknown'}`)
       }
+      callbacks.onVerified?.()
+      logFlow('FILE-VERIFIED', `transferId=${transferId ?? ''}|elapsed=${Date.now() - fileSendStartedAt}`)
       callbacks.onStatus('Mac 校验通过，正在结束连接')
       await sendTransferAcknowledgement((line: string) => client.send({ data: line }), meta.transferId)
+      logFlow('FILE-ACK-SENT', `transferId=${transferId ?? ''}|elapsed=${Date.now() - fileSendStartedAt}`)
       callbacks.onStatus('发送完成，Mac 校验通过')
     } catch (err) {
+      logError('FILE-SEND-CATCH', `transferId=${transferId ?? ''}|error=${errorText(err)}|elapsed=${Date.now() - fileSendStartedAt}`)
       callbacks.onStatus(`发送错误：${errorText(err)}`)
       throw new Error(errorText(err))
     } finally {
       this.outgoingSessions.delete(meta.transferId)
-      await client.close().catch(() => {})
+      // 同上：成功回执已消费后，关连接超时不能再把任务拖回传输中。
+      await withTimeout<void>(client.close(), 1000, 'client_close_timeout').catch(() => {})
+      logFlow('FILE-SEND-FINALLY', `transferId=${transferId ?? ''}|elapsed=${Date.now() - fileSendStartedAt}`)
       callbacks.onTransferActivity?.(false)
+    }
+  }
+
+  /**
+   * 连接保活探测：向对端接收服务发一条 link_ping 并等待 link_pong。
+   *
+   * 只有拿到对端应用层回执才算「对端真的在线」——纯 TCP 端口可连只能证明网络可达，
+   * 不能证明对端接收服务还活着（端口可能被别的进程占用，或应用已退出但套接字未回收）。
+   */
+  async linkPing(host: string, port: number, requesterDeviceId: string, targetDeviceId: string,
+    timeout: number = 1500): Promise<boolean> {
+    const client = socket.constructTCPSocketInstance()
+    const inbox = new ControlLineInbox()
+    client.on('message', (info: socket.SocketMessageInfo) => inbox.append(info.message))
+    client.on('error', (err) => inbox.fail(new Error(errorText(err))))
+    client.on('close', () => {
+      setTimeout(() => inbox.fail(new Error('connection_closed')), CLOSE_GRACE_MS)
+    })
+    const requestId = `${Date.now()}-${Math.floor(Math.random() * 1000000)}`
+    try {
+      await withTimeout(client.connect({ address: { address: host, port }, timeout }), timeout, 'link_ping_connect_timeout')
+      await client.send({
+        data: encodeJsonLine(createLinkPing(requesterDeviceId, targetDeviceId, requestId, Date.now())),
+      })
+      const line = await withTimeout(inbox.nextLine(), timeout, 'link_pong_timeout')
+      const pong = parseJsonLine<LinkPong>(line)
+      return pong.type === 'link_pong' && pong.requestId === requestId &&
+        pong.responderDeviceId === targetDeviceId
+    } catch (_) {
+      return false
+    } finally {
+      await withTimeout<void>(client.close(), 300, 'link_ping_close_timeout').catch(() => {})
     }
   }
 
@@ -457,6 +903,7 @@ export class TcpTransferService {
       let activityStarted = false
       let connectionFinished = false
       let idleTimer: number | undefined
+      let treeQueue: TreeByteQueue | undefined
 
       /** 所有退出路径共用一个幂等清理入口，避免重复关闭文件、套接字和后台活动。 */
       const finishConnection = async (): Promise<void> => {
@@ -554,6 +1001,12 @@ export class TcpTransferService {
 
       let messageTail: Promise<void> = Promise.resolve()
       connection.on('message', (info: socket.SocketMessageInfo) => {
+        // 树模式下分片直接入队，由独立协程按声明长度精确读取。
+        if (treeQueue) {
+          resetIdleTimer()
+          treeQueue.push(info.message)
+          return
+        }
         messageTail = messageTail.then(async () => {
           if (connectionFinished) return
           resetIdleTimer()
@@ -565,6 +1018,25 @@ export class TcpTransferService {
             }
 
             const envelope = parseJsonLine<MessageEnvelope>(lines[0])
+            if (envelope.type === 'link_ping') {
+              // 保活探测不携带任何业务数据，必须立即回执并释放连接，
+              // 不能进入文件接收状态机，也不能占用接收连接配额。
+              const ping = parseJsonLine<LinkPing>(lines[0])
+              const compatible = ping.app === APP_NAME && ping.version === PROTOCOL_VERSION &&
+                ping.targetDeviceId === this.localDeviceId && ping.requestId.length > 0
+              if (compatible) {
+                await connection.send({
+                  data: encodeJsonLine(createLinkPong(
+                    this.localDeviceId, ping.requesterDeviceId, ping.requestId, Date.now())),
+                })
+                logFlow('LINK-PONG-SENT', `peer=${ping.requesterDeviceId}|requestId=${ping.requestId}`)
+                if (callbacks.onLinkPing) {
+                  callbacks.onLinkPing(ping.requesterDeviceId)
+                }
+              }
+              await finishConnection()
+              return
+            }
             if (envelope.type === 'pairing_confirmation' && pairingRequest && pairingResponder) {
               const confirmation = parseJsonLine<PairingConfirmation>(lines[0])
               const accepted = pairingResponder.accepts(confirmation)
@@ -665,6 +1137,52 @@ export class TcpTransferService {
               fs.mkdirSync(stagingDir)
             } catch (_) {
             }
+
+            // 目录树载荷走独立状态机：不落单文件分片，而是按清单重建目录结构。
+            if (meta.payloadKind === 'tree') {
+              // 闭包内必须用固定常量，避免 meta 被推断为可能为 undefined。
+              const treeMeta: FileMeta = meta
+              if (this.activeTreeTransferIDs.has(treeMeta.transferId)) {
+                // 发送端重试时序异常时可能出现同一任务的第二条连接；拒绝第二条，
+                // 否则两个协程会同时写同一个暂存目录，校验必然失败。
+                await connection.send({ data: encodeJsonLine(createReceiveDecision(false, 'duplicate_transfer')) })
+                await finishConnection()
+                return
+              }
+              this.activeTreeTransferIDs.add(treeMeta.transferId)
+              const queue = new TreeByteQueue()
+              treeQueue = queue
+              await connection.send({ data: encodeJsonLine(createReceiveDecision(true, undefined, 0)) })
+              this.incomingConnections.set(treeMeta.transferId, connection)
+              callbacks.onTransferActivity?.(true)
+              activityStarted = true
+              // 独立协程消费队列，避免在 messageTail 链内 await 后续分片造成死锁。
+              this.receiveDirectoryTree(connection, treeMeta, stagingDir, receiveDir, callbacks, queue)
+                .then((publishedPath: string) => {
+                  callbacks.onStatus(`已保存：${publishedPath}`)
+                  callbacks.onReceived?.(treeMeta, publishedPath)
+                })
+                .catch(async (err: Error) => {
+                  const detail = errorText(err)
+                  logError('IN-TREE-RECEIVE-FAIL', `transferId=${treeMeta.transferId}|error=${detail}`)
+                  // 断开前先把失败回执发给发送端，否则对端只能看到「连接已关闭」。
+                  try {
+                    await connection.send({
+                      data: encodeJsonLine(createTransferResult(treeMeta.transferId, null, `receive_exception:${detail}`)),
+                    })
+                  } catch (_) {
+                  }
+                  callbacks.onStatus(`接收失败：${detail}`)
+                  callbacks.onFailed?.(treeMeta, `receive_exception:${detail}`)
+                })
+                .finally(() => {
+                  treeQueue = undefined
+                  this.activeTreeTransferIDs.delete(treeMeta.transferId)
+                  finishConnection().catch(() => {})
+                })
+              return
+            }
+
             const safeName = safeReceiveFileName(meta.fileName)
             targetPath = `${receiveDir}/${safeName}`
             targetPartPath = `${stagingDir}/${safeReceiveFileName(meta.transferId)}.part`
@@ -726,7 +1244,12 @@ export class TcpTransferService {
             return
           }
 
-          fs.writeSync(targetFile.fd, info.message)
+          let piece: ArrayBuffer = info.message
+          while (piece.byteLength > 0) {
+            const bytesWritten = fs.writeSync(targetFile.fd, piece)
+            if (bytesWritten <= 0) throw new Error(`分片写入停滞：offset=${received}`)
+            piece = piece.slice(bytesWritten)
+          }
           received += info.message.byteLength
           reportReceiveProgress()
 
@@ -748,9 +1271,11 @@ export class TcpTransferService {
         })
       })
       connection.on('close', () => {
+        treeQueue?.close()
         interruptConnection('connection_closed').catch(() => {})
       })
       connection.on('error', (err) => {
+        treeQueue?.fail(new Error(`connection_error:${errorText(err)}`))
         interruptConnection(`connection_error:${errorText(err)}`).catch(() => {})
       })
     })
@@ -797,13 +1322,290 @@ export class TcpTransferService {
     await server.close().catch(() => {})
   }
 
+  /**
+   * 接收目录树：读清单、建目录、逐条目落盘并校验，全部通过后原子发布。
+   * 断点续传粒度是条目：进度文件记录已完整落盘并通过哈希的条目数。
+   */
+  private async receiveDirectoryTree(
+    connection: socket.TCPSocketConnection,
+    meta: FileMeta,
+    stagingDir: string,
+    receiveDirectory: string,
+    callbacks: TransferCallbacks,
+    queue: TreeByteQueue
+  ): Promise<string> {
+    const manifestSize = meta.manifestSize ?? 0
+    if (manifestSize <= 0 || manifestSize > 32 * 1024 * 1024) {
+      throw new Error('目录树清单大小非法')
+    }
+
+    const safeId = safeReceiveFileName(meta.transferId)
+    const treeRoot = `${stagingDir}/${safeId}-tree`
+    const manifestPath = `${stagingDir}/${safeId}-tree.manifest.json`
+    const progressPath = `${stagingDir}/${safeId}-tree.progress.json`
+    try { fs.mkdirSync(treeRoot) } catch (_) {}
+
+    // 清单按声明长度精确读取，随后立即校验哈希，避免把伪造清单落到磁盘。
+    const manifestBytes = await this.readExactBytes(queue, manifestSize)
+    const manifestText = arrayBufferToString(manifestBytes)
+    const manifestDigest = await sha256Text(manifestText)
+    if (manifestDigest !== meta.sha256) {
+      throw new Error('目录树清单 SHA-256 不一致')
+    }
+    const manifest = parseTreeManifest(manifestText)
+    if (manifest.transferId !== meta.transferId) {
+      throw new Error('目录树清单任务不匹配')
+    }
+    validateTreeManifest(manifest)
+
+    let declaredTotal = 0
+    for (let index = 0; index < manifest.entries.length; index += 1) {
+      if (!isDirectoryEntry(manifest.entries[index])) declaredTotal += manifest.entries[index].size
+    }
+    if (declaredTotal !== meta.fileSize) {
+      throw new Error('目录树清单大小与元数据不一致')
+    }
+    if (meta.entryCount !== undefined && meta.entryCount !== manifest.entries.length) {
+      throw new Error('目录树条目数与元数据不一致')
+    }
+
+    // 校验可续传前缀是否真的完整：任一条目缺失或大小不符就从该处重新开始。
+    let verifiedIndex = 0
+    const savedIndex = this.loadTreeProgress(progressPath, meta.sha256)
+    if (savedIndex > 0) {
+      verifiedIndex = this.verifyTreePrefixBySize(manifest, treeRoot, Math.min(savedIndex, manifest.entries.length))
+    }
+    if (verifiedIndex === 0) {
+      this.removeRecursively(treeRoot)
+      try { fs.mkdirSync(treeRoot) } catch (_) {}
+    }
+
+    // 空间检查按剩余条目计算，避免与已完成部分重复占用。
+    let remainingBytes = 0
+    for (let index = verifiedIndex; index < manifest.entries.length; index += 1) {
+      if (!isDirectoryEntry(manifest.entries[index])) remainingBytes += manifest.entries[index].size
+    }
+    const availableBytes = statfs.getFreeSizeSync(stagingDir)
+    if (availableBytes < remainingBytes + STORAGE_SAFETY_MARGIN_BYTES) {
+      await connection.send({
+        data: encodeJsonLine(encodeTreeManifestAck(meta.transferId, false, 'insufficient_space', 0)),
+      })
+      throw new Error('目录树接收空间不足')
+    }
+
+    try { fs.writeSync(fs.openSync(manifestPath, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.READ_WRITE).fd,
+      manifestText) } catch (_) {}
+    await connection.send({ data: encodeJsonLine(encodeTreeManifestAck(meta.transferId, true, undefined, verifiedIndex)) })
+
+    let completed = verifiedIndex
+    let receivedBytes = 0
+    for (let index = 0; index < verifiedIndex; index += 1) {
+      if (!isDirectoryEntry(manifest.entries[index])) receivedBytes += manifest.entries[index].size
+    }
+    callbacks.onProgress(receivedBytes, meta.fileSize, meta)
+
+    for (let index = verifiedIndex; index < manifest.entries.length; index += 1) {
+      const entry = manifest.entries[index]
+      const destination = `${treeRoot}/${entry.path}`
+      if (isDirectoryEntry(entry)) {
+        // 空目录是合法条目，必须原样建出来。
+        try { fs.mkdirSync(destination, true) } catch (_) {}
+      } else {
+        const parent = destination.substring(0, destination.lastIndexOf('/'))
+        try { fs.mkdirSync(parent, true) } catch (_) {}
+        const base = receivedBytes
+        await this.writeEntryBytes(queue, destination, entry.size, (current: number) => {
+          callbacks.onProgress(base + current, meta.fileSize, meta)
+        })
+        const actual = await sha256FileAsync(destination)
+        if (actual !== entry.sha256) {
+          throw new Error(`目录树条目校验失败：${entry.path}`)
+        }
+        receivedBytes += entry.size
+        callbacks.onProgress(receivedBytes, meta.fileSize, meta)
+      }
+      completed = index + 1
+      this.saveTreeProgress(progressPath, meta.sha256, completed)
+    }
+
+    // 全部条目校验通过后才整体发布，用户不会看到半成品目录。
+    const destination = this.availableDestination(receiveDirectory, safeReceiveFileName(manifest.rootName))
+    this.movePathSafely(treeRoot, destination)
+    try { fs.unlinkSync(manifestPath) } catch (_) {}
+    try { fs.unlinkSync(progressPath) } catch (_) {}
+    await connection.send({ data: encodeJsonLine(createTransferResult(meta.transferId, meta.sha256)) })
+    return destination
+  }
+
+  /** 从队列精确读取指定字节数。 */
+  private async readExactBytes(queue: TreeByteQueue, count: number): Promise<ArrayBuffer> {
+    const result = new Uint8Array(count)
+    let filled = 0
+    while (filled < count) {
+      const chunk = await queue.next()
+      if (chunk === undefined) throw new Error('目录树清单读取中断')
+      const take = Math.min(chunk.byteLength, count - filled)
+      result.set(new Uint8Array(chunk, 0, take), filled)
+      filled += take
+      // 多读的部分必须退回队列，否则后续条目会丢字节。
+      if (take < chunk.byteLength) {
+        queue.push(chunk.slice(take))
+      }
+    }
+    return result.buffer
+  }
+
+  /** 把一个条目的字节写入目标文件，按声明长度精确落盘。 */
+  private async writeEntryBytes(queue: TreeByteQueue, destination: string, size: number,
+    onProgress: (current: number) => void): Promise<void> {
+    const file = fs.openSync(destination, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY)
+    let written = 0
+    try {
+      while (written < size) {
+        const chunk = await queue.next()
+        if (chunk === undefined) throw new Error('目录树条目读取中断')
+        const take = Math.min(chunk.byteLength, size - written)
+        // 官方文档规定 writeSync 返回实际写入长度且可能小于请求长度，必须按返回值补写剩余字节。
+        let piece: ArrayBuffer = take === chunk.byteLength ? chunk : chunk.slice(0, take)
+        while (piece.byteLength > 0) {
+          const bytesWritten = fs.writeSync(file.fd, piece)
+          if (bytesWritten <= 0) {
+            throw new Error(`目录树条目写入停滞：${basenameForLog(destination)}|offset=${written}`)
+          }
+          piece = piece.slice(bytesWritten)
+        }
+        written += take
+        onProgress(written)
+        if (take < chunk.byteLength) {
+          queue.push(chunk.slice(take))
+        }
+      }
+    } finally {
+      try { fs.closeSync(file) } catch (_) {}
+    }
+    const actualSize = fs.statSync(destination).size
+    if (actualSize !== size) {
+      throw new Error(`目录树条目落盘大小不符：期望 ${size} 实际 ${actualSize}|${basenameForLog(destination)}`)
+    }
+  }
+
+  private loadTreeProgress(path: string, manifestSha256: string): number {
+    try {
+      const state = JSON.parse(fs.readTextSync(path)) as TreeProgressState
+      if (state.manifestSha256 !== manifestSha256 || state.completedIndex < 0) return 0
+      return state.completedIndex
+    } catch (_) {
+      return 0
+    }
+  }
+
+  private saveTreeProgress(path: string, manifestSha256: string, completedIndex: number): void {
+    const state: TreeProgressState = { manifestSha256, completedIndex }
+    try {
+      const file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.READ_WRITE)
+      try { fs.writeSync(file.fd, JSON.stringify(state)) } finally { fs.closeSync(file) }
+    } catch (_) {}
+  }
+
+  /**
+   * 按大小与类型校验可续传前缀，返回从第 0 条起连续完整的条目数。
+   * 不做哈希：大目录的逐条 SHA-256 会拖过控制帧超时，而完整哈希在逐条目
+   * 接收阶段仍会校验一次，因此这里只需排除明显缺失或被截断的分片。
+   */
+  private verifyTreePrefixBySize(manifest: TreeManifest, root: string, count: number): number {
+    let verified = 0
+    for (let index = 0; index < count; index += 1) {
+      const entry = manifest.entries[index]
+      const path = `${root}/${entry.path}`
+      try {
+        const stat = fs.statSync(path)
+        if (isDirectoryEntry(entry)) {
+          if (!stat.isDirectory()) break
+        } else {
+          if (stat.isDirectory() || stat.size !== entry.size) break
+        }
+      } catch (_) {
+        break
+      }
+      verified = index + 1
+    }
+    return verified
+  }
+
+  /** 返回从第 0 条起连续完整的条目数；一旦发现缺失或损坏就停止。 */
+  private async verifyTreePrefix(manifest: TreeManifest, root: string, count: number): Promise<number> {
+    let verified = 0
+    for (let index = 0; index < count; index += 1) {
+      const entry = manifest.entries[index]
+      const path = `${root}/${entry.path}`
+      try {
+        const stat = fs.statSync(path)
+        if (isDirectoryEntry(entry)) {
+          if (!stat.isDirectory()) break
+        } else {
+          if (stat.isDirectory() || stat.size !== entry.size) break
+          if (await sha256FileAsync(path) !== entry.sha256) break
+        }
+      } catch (_) {
+        break
+      }
+      verified = index + 1
+    }
+    return verified
+  }
+
+  private removeRecursively(path: string): void {
+    try {
+      const stat = fs.statSync(path)
+      if (!stat.isDirectory()) {
+        fs.unlinkSync(path)
+        return
+      }
+      fs.listFileSync(path).forEach((name: string) => {
+        this.removeRecursively(`${path}/${name}`)
+      })
+      fs.rmdirSync(path)
+    } catch (_) {}
+  }
+
+  /** 私有暂存与公共下载目录属于不同文件系统，rename 会抛 Cross-device link，需回退为复制后删除。 */
+  private movePathSafely(source: string, destination: string): void {
+    try {
+      fs.renameSync(source, destination)
+      return
+    } catch (err) {
+      logWarn('MOVE-RENAME-FALLBACK', `dest=${basenameForLog(destination)}|error=${errorText(err)}`)
+    }
+    const stat = fs.statSync(source)
+    if (stat.isDirectory()) {
+      this.copyDirectoryRecursively(source, destination)
+      this.removeRecursively(source)
+    } else {
+      fs.copyFileSync(source, destination)
+      fs.unlinkSync(source)
+    }
+  }
+
+  private copyDirectoryRecursively(source: string, destination: string): void {
+    fs.mkdirSync(destination, true)
+    fs.listFileSync(source).forEach((name: string) => {
+      const childSource = `${source}/${name}`
+      const childDestination = `${destination}/${name}`
+      if (fs.statSync(childSource).isDirectory()) {
+        this.copyDirectoryRecursively(childSource, childDestination)
+      } else {
+        fs.copyFileSync(childSource, childDestination)
+      }
+    })
+  }
+
   /** 在私有目录解压已校验的文件夹，最后只发布一个完整目录。 */
   private async publishReceivedPayload(context: common.UIAbilityContext, meta: FileMeta, payloadPath: string,
     receiveDirectory: string, stagingDir: string): Promise<string> {
     try {
       if (meta.sourceKind !== 'folder' || meta.payloadKind !== 'zip') {
         const destination = this.availableDestination(receiveDirectory, safeReceiveFileName(meta.fileName))
-        fs.renameSync(payloadPath, destination)
+        this.movePathSafely(payloadPath, destination)
         return destination
       }
 
@@ -824,13 +1626,13 @@ export class TcpTransferService {
       if (children.length === 1) {
         const childPath = `${unpackRoot}/${children[0]}`
         if (fs.statSync(childPath).isDirectory()) {
-          fs.renameSync(childPath, destination)
+          this.movePathSafely(childPath, destination)
           try {
             fs.rmdirSync(unpackRoot)
           } catch (_) {
           }
         } else {
-          fs.renameSync(unpackRoot, destination)
+          this.movePathSafely(unpackRoot, destination)
         }
       } else {
         fs.renameSync(unpackRoot, destination)

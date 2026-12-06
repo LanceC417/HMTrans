@@ -66,6 +66,8 @@ export interface PadNetworkActionHost {
   forgetTrustedDevice(deviceId: string, statusMessage: string): Promise<void>
   rememberDevice(device: DeviceInfo): Promise<void>
   isTrusted(deviceId?: string): boolean
+  resumeWaitingTransfers(device: DeviceInfo): void
+  scheduleWaitingTransferRetry(id: string): void
   /** 取本机记录的已配对设备信息，用于换网后按已知地址回连。 */
   persistedDevice(deviceId: string): DeviceInfo | undefined
   identityMatches(deviceId?: string, fingerprint?: string): boolean

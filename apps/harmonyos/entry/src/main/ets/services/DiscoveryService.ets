@@ -2,6 +2,7 @@ import { socket } from '@kit.NetworkKit'
 import { arrayBufferToString } from '../common/Bytes'
 import { DISCOVERY_PORT, DeviceInfo, createDeviceInfo } from '../common/Protocol'
 import { errorText } from '../common/ErrorText'
+import { logFlow, logWarn } from '../common/TransferLog'
 
 export interface DiscoveryCallbacks {
   onDevice: (device: DeviceInfo) => void
@@ -83,6 +84,7 @@ export class DiscoveryService {
         }
         this.receivedPackets += 1
         this.lastReceivedAt = Date.now()
+        logFlow('DISC-RX', `from=${device.deviceId}|ip=${device.ip}|ack=${device.acknowledgedDeviceId ?? ''}|remote=${info.remoteInfo.address}`)
         const advertisedAddress = device.ip
         device.ip = this.resolvePeerAddress(advertisedAddress, info.remoteInfo.address)
         callbacks.onDevice(device)
@@ -124,7 +126,7 @@ export class DiscoveryService {
     const sendBeacon = async () => {
       const info = createDeviceInfo(
         deviceName, transferPort, this.deviceId, localIp, networkName, systemVersion, this.identityFingerprint,
-        undefined, screenCastPort, '0.3.0', ['send-h264']
+        undefined, screenCastPort, '0.3.0', ['send-h264'], ['tree-v1']
       )
       for (let index = 0; index < beaconTargets.length; index++) {
         try {
@@ -180,7 +182,7 @@ export class DiscoveryService {
     const info = createDeviceInfo(
       this.beaconDeviceName, this.beaconTransferPort, this.deviceId, this.beaconLocalIp,
       this.beaconNetworkName, this.beaconSystemVersion, this.identityFingerprint,
-      undefined, this.beaconScreenCastPort, '0.3.0', ['send-h264']
+      undefined, this.beaconScreenCastPort, '0.3.0', ['send-h264'], ['tree-v1']
     )
     try {
       await udp.send({
@@ -242,7 +244,7 @@ export class DiscoveryService {
     this.directedReplyAt.set(deviceId, now)
     const info = createDeviceInfo(
       deviceName, transferPort, this.deviceId, localIp, networkName, systemVersion, this.identityFingerprint, deviceId,
-      screenCastPort, '0.3.0', ['send-h264']
+      screenCastPort, '0.3.0', ['send-h264'], ['tree-v1']
     )
     udp.send({
       data: JSON.stringify(info),
@@ -250,7 +252,10 @@ export class DiscoveryService {
         address,
         port: this.discoveryPort,
       },
+    }).then(() => {
+      logFlow('DISC-ACK-SENT', `peer=${deviceId}|address=${address}`)
     }).catch((err: Error) => {
+      logWarn('DISC-ACK-FAIL', `peer=${deviceId}|address=${address}|error=${errorText(err)}`)
       console.error(`[HMTrans.Discovery] acknowledgement failed peer=${deviceId}: ${errorText(err)}`)
     })
   }

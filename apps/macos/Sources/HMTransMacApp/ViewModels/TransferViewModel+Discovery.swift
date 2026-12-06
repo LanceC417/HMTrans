@@ -62,6 +62,9 @@ extension TransferViewModel {
                     }
                 }
             }
+            // stopDiscovery 会停掉保活（网络切换、关闭连接、改端口都会走它），
+            // 因此发现服务重新启动时必须把保活一起拉起来，否则连接状态从此不再刷新。
+            startLinkKeepalive()
             return true
         } catch {
             if discoveryGeneration == generation { discovery = nil }
@@ -73,6 +76,7 @@ extension TransferViewModel {
 
     func stopDiscovery() {
         cancelReconnectTasks()
+        stopLinkKeepalive()
         discoveryGeneration &+= 1
         discovery?.stop()
         discovery = nil
@@ -80,6 +84,13 @@ extension TransferViewModel {
         deviceLastSeenAt = [:]
         confirmedDeviceLastSeenAt = [:]
         connectedDeviceIDs = []
+        linkAliveAt = [:]
+        linkFailureStreak = [:]
+        linkProbeStartedAt = [:]
+        lastLinkProbeAttemptAt = [:]
+        lastLinkStaleAckLogAt = [:]
+        lastLinkProbeRunAt = .distantPast
+        lastPublishedAliveDeviceIDs = []
     }
 
     func mergeDiscoveredDevice(_ incoming: DeviceInfo) {
@@ -110,6 +121,11 @@ extension TransferViewModel {
         if acknowledgementMatches {
             markDeviceConfirmed(incoming.deviceId)
         }
+        // 即使收到了 UDP 回执，只要 TCP 保活不在有效期内就补一次应用层确认：
+        // 手机在广播但链路已死时，只靠回执会让 Mac 单侧停在「已连接」。
+        if !isBidirectionallyConnected(incoming) {
+            confirmByTCPFallback(incoming)
+        }
         persist(device: incoming)
     }
 
@@ -134,15 +150,90 @@ extension TransferViewModel {
         receivingTransferIds.first(where: { $0.value == itemID })?.key
     }
 
+    /// 自动续传：单任务单计时器 + 指数退避 + 上限。
+    ///
+    /// 旧实现只睡 2 秒重试一次、且多个入口（链路恢复、手动继续）各自排期：
+    /// 手机端不在前台时 TCP 连接会被持续拒绝，于是每 10 秒重建一次发送任务，
+    /// 日志与主线程被刷爆，界面看起来就是卡死；同一任务还可能并发两条连接，
+    /// 接收端出现两份写入者，目录树校验必然失败。
     func scheduleAutomaticResume(id: UUID) {
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(2))
-            guard let self,
-                  let item = currentTransfers.first(where: { $0.id == id && $0.state == .waiting }),
-                  matchingNearbyDevice(for: item) != nil,
-                  transferControls[id] == nil else { return }
-            resumePersistedTransfer(item)
+        guard scheduledResumeTasks[id] == nil else { return }
+        let attempt = resumeAttempts[id] ?? 0
+        guard attempt < Self.maximumResumeAttempts else {
+            resumeAttempts[id] = nil
+            logWarn("MAC-RESUME-GIVEUP", "transferId=\(id.uuidString)|attempts=\(attempt)")
+            if let index = currentTransfers.firstIndex(where: { $0.id == id && $0.state == .waiting }) {
+                currentTransfers[index].detail = "连接中断，多次重连失败，可手动继续"
+                currentTransfers[index].updatedAt = Date()
+            }
+            return
         }
+        let delays: [Double] = [2, 5, 10, 20, 30]
+        let delay = delays[min(attempt, delays.count - 1)]
+        logFlow("MAC-RESUME-SCHEDULE", "transferId=\(id.uuidString)|attempt=\(attempt)|delay=\(delay)")
+        scheduledResumeTasks[id] = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard let self else { return }
+            self.scheduledResumeTasks[id] = nil
+            guard let item = self.currentTransfers.first(where: { $0.id == id && $0.state == .waiting }) else {
+                self.resumeAttempts[id] = nil
+                return
+            }
+            self.resumeAttempts[id] = attempt + 1
+            // 设备必须真的在线才值得发起连接；否则保持等待，等链路恢复事件或下一轮退避。
+            guard let device = self.matchingNearbyDevice(for: item),
+                  self.isBidirectionallyConnected(device) else {
+                self.scheduleAutomaticResume(id: id)
+                return
+            }
+            guard !self.inFlightSendTransferIDs.contains(id), self.transferControls[id] == nil else {
+                self.scheduleAutomaticResume(id: id)
+                return
+            }
+            // 端口探测放到后台线程，绝不能在主线程做阻塞连接测试。
+            let reachable = await Task.detached(priority: .utility) {
+                tcpPortIsOpen(host: device.ip, port: device.port, timeout: 0.6)
+            }.value
+            guard reachable else {
+                logFlow("MAC-RESUME-PORT-CLOSED", "transferId=\(id.uuidString)|attempt=\(attempt)")
+                self.scheduleAutomaticResume(id: id)
+                return
+            }
+            self.resumePersistedTransfer(item, using: device)
+        }
+    }
+
+    /// 链路恢复后不要立即重连：先探测对端接收端口是否真的在监听。
+    func scheduleReceiverPortCheckedResume(for device: DeviceInfo) {
+        let waiting = currentTransfers.filter { item in
+            item.direction == .sending && item.state == .waiting &&
+            item.deviceId == device.deviceId && !inFlightSendTransferIDs.contains(item.id)
+        }
+        guard !waiting.isEmpty else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let reachable = await Task.detached(priority: .utility) {
+                tcpPortIsOpen(host: device.ip, port: device.port, timeout: 0.6)
+            }.value
+            guard reachable, self.isBidirectionallyConnected(device) else {
+                logFlow("MAC-RESUME-PORT-CLOSED", "deviceId=\(device.deviceId)|waiting=\(waiting.count)")
+                return
+            }
+            self.resumeWaitingTransfers(for: device)
+        }
+    }
+
+    /// 任务结束/取消/转为其他状态后必须取消退避计时器，否则会在后台继续重连。
+    func cancelAutomaticResume(id: UUID, resetAttempts: Bool = true) {
+        scheduledResumeTasks[id]?.cancel()
+        scheduledResumeTasks[id] = nil
+        if resetAttempts { resumeAttempts[id] = nil }
+    }
+
+    func cancelAllAutomaticResumes() {
+        for (_, task) in scheduledResumeTasks { task.cancel() }
+        scheduledResumeTasks.removeAll()
+        resumeAttempts.removeAll()
     }
 
     func startDevicePruning() {
@@ -155,6 +246,230 @@ extension TransferViewModel {
                 try? await Task.sleep(for: .seconds(4))
             }
         }
+        startLinkKeepalive()
+    }
+
+    /// 独立定时器驱动的保活：不依赖任何 UDP 包是否到达。
+    func startLinkKeepalive() {
+        guard linkProbeTask == nil else { return }
+        // 只有确实需要探测（发现开关打开）时才阻止 App Nap，避免空转耗电。
+        if discoveryEnabled { updateLinkKeepaliveActivity() }
+        linkProbeTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                self?.runLinkProbes()
+                try? await Task.sleep(for: .seconds(Self.linkProbeInterval))
+            }
+        }
+        logFlow("LINK-KEEPALIVE", "action=start|trusted=\(trustedDeviceCount)|\(linkDiagnosticSummary())")
+    }
+
+    func stopLinkKeepalive() {
+        if linkProbeTask != nil {
+            logFlow("LINK-KEEPALIVE", "action=stop|\(linkDiagnosticSummary())")
+        }
+        linkProbeTask?.cancel()
+        linkProbeTask = nil
+        linkProbeInFlight.removeAll()
+        linkProbeStartedAt = [:]
+        lastLinkProbeRunAt = .distantPast
+        endLinkKeepaliveActivity()
+    }
+
+    /// 应用回到前台 / 系统唤醒 / 网络恢复时强制重启保活。
+    ///
+    /// App Nap 会把后台应用的定时器节流到分钟级，期间 linkAliveAt 已过期但
+    /// SwiftUI 不会因时间流逝重算；这里直接重挂保活循环、清掉可能残留的
+    /// in-flight 标记并立即补测一次，避免界面停在旧的「已连接」。
+    func handleLinkKeepaliveResume(reason: String) {
+        guard discoveryEnabled else { return }
+        let staleInFlight = linkProbeInFlight.count
+        stopLinkKeepalive()
+        startLinkKeepalive()
+        logFlow("LINK-RESUME", "reason=\(reason)|staleInFlight=\(staleInFlight)|\(linkDiagnosticSummary())")
+        runLinkProbes(force: true)
+        publishLinkStateIfNeeded()
+    }
+
+    /// 时间流逝不是 SwiftUI 的观察依赖：linkAliveAt 到期本身不会触发重绘，
+    /// 界面可能停在旧的「已连接」。每次保活 tick 比对在线集合，变化时才整体赋值。
+    func publishLinkStateIfNeeded() {
+        let aliveIDs = Set(nearbyDevices.filter { isLinkAlive($0.deviceId) }.map(\.deviceId))
+        let previous = lastPublishedAliveDeviceIDs
+        guard aliveIDs != previous else { return }
+        lastPublishedAliveDeviceIDs = aliveIDs
+        connectedDeviceIDs = aliveIDs
+        // TTL 到期时没有 markLinkFailed 事件，状态文案也要跟着收敛，
+        // 否则顶部会一直写着「已连接：…」而卡片已经回到离线分组。
+        if !previous.subtracting(aliveIDs).isEmpty, status.hasPrefix("已连接") {
+            status = "连接已断开，正在自动重连"
+        }
+        // 整体赋值可以稳定触发 Observation，让设备卡片在已连接/离线分组之间移动。
+        nearbyDevices = nearbyDevices
+        logFlow("LINK-STATE-SYNC", "alive=\(aliveIDs.count)|\(linkDiagnosticSummary())")
+    }
+
+    /// 保活期间持有 ProcessInfo 活动令牌，避免 App Nap 把 5 秒定时器节流到分钟级。
+    /// 只在存在已配对设备时持有，没有连接对象时立刻释放，避免无谓地阻止 App Nap。
+    private func updateLinkKeepaliveActivity() {
+        if trustedDeviceCount > 0 {
+            guard linkKeepaliveActivity == nil else { return }
+            linkKeepaliveActivity = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiatedAllowingIdleSystemSleep, .suddenTerminationDisabled],
+                reason: "HM互传正在保活局域网连接"
+            )
+            logFlow("LINK-ACTIVITY", "action=begin|trusted=\(trustedDeviceCount)")
+        } else {
+            endLinkKeepaliveActivity()
+        }
+    }
+
+    private func endLinkKeepaliveActivity() {
+        guard let activity = linkKeepaliveActivity else { return }
+        ProcessInfo.processInfo.endActivity(activity)
+        linkKeepaliveActivity = nil
+        logFlow("LINK-ACTIVITY", "action=end")
+    }
+
+    private var trustedDeviceCount: Int {
+        persistedDevices.reduce(0) { count, device in
+            TrustedDevicesStore.contains(device.id) ? count + 1 : count
+        }
+    }
+
+    /// LINK-* 诊断：把定时器、in-flight、失败计数与上次探测时间压成一行，便于复现长期静默问题。
+    func linkDiagnosticSummary() -> String {
+        let now = Date()
+        let inFlight = linkProbeInFlight.sorted().map { deviceID -> String in
+            let age = linkProbeStartedAt[deviceID].map { Int(now.timeIntervalSince($0) * 1000) } ?? -1
+            return "\(deviceID):\(age)ms"
+        }.joined(separator: ",")
+        let streaks = linkFailureStreak
+            .filter { $0.value > 0 }
+            .sorted { $0.key < $1.key }
+            .map { "\($0.key):\($0.value)" }
+            .joined(separator: ",")
+        let aliveAge = linkAliveAt
+            .sorted { $0.key < $1.key }
+            .map { "\($0.key):\(Int(now.timeIntervalSince($0.value) * 1000))ms" }
+            .joined(separator: ",")
+        let lastProbe = lastLinkProbeAttemptAt
+            .sorted { $0.key < $1.key }
+            .map { "\($0.key):\(Int(now.timeIntervalSince($0.value) * 1000))ms" }
+            .joined(separator: ",")
+        let lastRunAgo = lastLinkProbeRunAt == .distantPast
+            ? -1
+            : Int(now.timeIntervalSince(lastLinkProbeRunAt) * 1000)
+        return "timer=\(linkProbeTask != nil ? "on" : "off")|lastRunAgoMs=\(lastRunAgo)"
+            + "|inFlight=[\(inFlight)]|lastProbe=[\(lastProbe)]|streak=[\(streaks)]|aliveAge=[\(aliveAge)]"
+    }
+
+    /// UDP 回执在 TCP 证据过期后仍到达，是「对端在广播但链路已死」的典型单侧证据。
+    /// 每台设备 30 秒最多记录一次，避免广播周期把文件日志刷满。
+    /// 调用方 markDeviceConfirmed 在 TransferViewModel.swift 里，跨文件访问需要 internal。
+    func shouldLogStaleLinkAck(_ deviceID: String) -> Bool {
+        let now = Date()
+        if let last = lastLinkStaleAckLogAt[deviceID], now.timeIntervalSince(last) < 30 { return false }
+        lastLinkStaleAckLogAt[deviceID] = now
+        return true
+    }
+
+    private func runLinkProbes(force: Bool = false) {
+        let now = Date()
+        let previousRunAt = lastLinkProbeRunAt
+        var forceProbe = force
+        lastLinkProbeRunAt = now
+        // 定时器间隔明显拉长说明刚被 App Nap / 系统休眠挂起过：先清残留再强制补测。
+        if !forceProbe, previousRunAt != .distantPast,
+           now.timeIntervalSince(previousRunAt) > Self.linkProbeResumeGap {
+            logWarn("LINK-RESUME-GAP", "gapMs=\(Int(now.timeIntervalSince(previousRunAt) * 1000))|\(linkDiagnosticSummary())")
+            linkProbeInFlight.removeAll()
+            linkProbeStartedAt = [:]
+            forceProbe = true
+        }
+        // 接收服务重启中不应连带让发送侧的连接状态失效：探测发往的是对端监听端口。
+        guard discoveryEnabled else {
+            publishLinkStateIfNeeded()
+            return
+        }
+        // 接收服务重启中不阻断探测：发送侧的「已连接」不应因接收服务恢复慢被一起拖成离线。
+        // （状态由 linkDiagnosticSummary 里的 timer/lastRun 体现，避免每 5 秒刷一条日志。）
+        updateLinkKeepaliveActivity()
+        for device in persistedDevices where TrustedDevicesStore.contains(device.id) {
+            if linkProbeInFlight.contains(device.id) {
+                let startedAt = linkProbeStartedAt[device.id]
+                let age = startedAt.map { now.timeIntervalSince($0) } ?? 0
+                // App Nap/后台冻结时 Task.detached 的回调可能一直不回来；超时后必须回收，
+                // 否则该设备永远不会再被探测，连接状态卡死在离线。
+                if !forceProbe, age < Self.linkProbeStaleLimit { continue }
+                logWarn("LINK-INFLIGHT-RECLAIM",
+                        "deviceId=\(device.id)|ageMs=\(Int(age * 1000))|force=\(forceProbe)|\(linkDiagnosticSummary())")
+                linkProbeInFlight.remove(device.id)
+                linkProbeStartedAt.removeValue(forKey: device.id)
+            }
+            let targets = linkProbeTargets(for: device)
+            guard !targets.isEmpty else { continue }
+            linkProbeInFlight.insert(device.id)
+            linkProbeStartedAt[device.id] = now
+            lastLinkProbeAttemptAt[device.id] = now
+            let deviceID = device.id
+            let selfID = deviceId
+            let timeout = Self.linkProbeTimeout
+            // 网络切换/关闭连接会 stopDiscovery 并清空 link 状态；迟到的探测回调
+            // 不能把旧链路重新写回「已连接」。
+            let generation = discoveryGeneration
+            Task.detached { [weak self] in
+                var reachableDevice: DeviceInfo?
+                for target in targets {
+                    if linkPing(
+                        host: target.ip,
+                        port: target.port,
+                        requesterDeviceId: selfID,
+                        targetDeviceId: deviceID,
+                        timeout: timeout
+                    ) {
+                        reachableDevice = target
+                        break
+                    }
+                }
+                await MainActor.run {
+                    guard let self else { return }
+                    self.linkProbeInFlight.remove(deviceID)
+                    self.linkProbeStartedAt.removeValue(forKey: deviceID)
+                    guard self.discoveryGeneration == generation else { return }
+                    guard let target = reachableDevice ?? targets.first else { return }
+                    if let reachableDevice {
+                        self.markLinkAlive(reachableDevice)
+                    } else {
+                        self.markLinkFailed(target, reason: "link_ping_unreachable")
+                    }
+                }
+            }
+        }
+        publishLinkStateIfNeeded()
+    }
+
+    /// 保活探测候选地址：当前发现地址优先，其后是本机记录的历史地址。
+    private func linkProbeTargets(for device: PersistedDevice) -> [DeviceInfo] {
+        var result: [DeviceInfo] = []
+        var seen = Set<String>()
+        let append = { (ip: String, port: UInt16) in
+            guard Self.isUsableAddress(ip), !seen.contains(ip), !isLocalIPv4Address(ip) else { return }
+            seen.insert(ip)
+            result.append(DeviceInfo(
+                deviceName: device.name,
+                platform: device.platform,
+                ip: ip,
+                port: port,
+                deviceId: device.id,
+                systemVersion: device.systemVersion
+            ))
+        }
+        if let live = nearbyDevices.first(where: { $0.deviceId == device.id }) {
+            append(live.ip, live.port)
+        }
+        append(device.address, device.port)
+        device.addressHistory?.forEach { append($0, device.port) }
+        return Array(result.prefix(6))
     }
 
     func startFallbackNetworkScan(force: Bool = false) {
@@ -261,16 +576,22 @@ extension TransferViewModel {
 
     private func pruneStaleDevices() {
         let now = Date()
+        // 保活在线的设备即使 UDP 发现包全部丢失也必须保留：连接状态由 TCP 保活决定，
+        // 设备从列表里消失会让用户看到「刚刚还连着，突然就没了」。
         nearbyDevices = nearbyDevices.filter {
+            if isLinkAlive($0.deviceId) { return true }
             guard let lastSeen = deviceLastSeenAt[$0.deviceId] else { return false }
             return now.timeIntervalSince(lastSeen) < discoveredDeviceTTL
         }
         let ids = Set(nearbyDevices.map(\.deviceId))
-        deviceLastSeenAt = deviceLastSeenAt.filter { ids.contains($0.key) }
-        confirmedDeviceLastSeenAt = confirmedDeviceLastSeenAt.filter {
-            ids.contains($0.key) && now.timeIntervalSince($0.value) < discoveredDeviceTTL
+        deviceLastSeenAt = deviceLastSeenAt.filter { ids.contains($0.key) || isLinkAlive($0.key) }
+        // confirmedDeviceLastSeenAt 不再承担 TTL 判定，降级只由保活失败计数触发。
+        confirmedDeviceLastSeenAt = confirmedDeviceLastSeenAt.filter { isLinkAlive($0.key) }
+        var updated = connectedDeviceIDs.filter { isLinkAlive($0) }
+        for device in nearbyDevices where isLinkAlive(device.deviceId) {
+            updated.insert(device.deviceId)
         }
-        connectedDeviceIDs = Set(confirmedDeviceLastSeenAt.keys)
+        connectedDeviceIDs = updated
     }
 
     private func mergeFallbackDevice(ip: String, port _: UInt16) {

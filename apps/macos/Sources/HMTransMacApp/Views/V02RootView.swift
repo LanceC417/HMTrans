@@ -270,7 +270,8 @@ private struct MacConnectionPage: View {
                     Text(device.deviceName).font(.system(size: 13, weight: .bold))
                     Text(deviceSystemDescription(platform: device.platform, version: device.systemVersion))
                         .font(.system(size: 9)).foregroundStyle(.secondary)
-                    Text(state == .alive ? "已连接" : "新设备 · 点击输入配对码")
+                    // 与鸿蒙端保持一致：已连接时同时显示实际地址，便于排查换网后的连通问题。
+                    Text(state == .alive ? "已连接 · \(device.ip)" : "新设备 · 点击输入配对码")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(state == .alive ? .green : .secondary)
                 }
@@ -297,7 +298,7 @@ private struct MacConnectionPage: View {
                 }
             }
         }
-        .accessibilityLabel("\(device.deviceName)，\(state == .alive ? "已连接" : "新设备，需要输入配对码")")
+        .accessibilityLabel("\(device.deviceName)，\(state == .alive ? "已连接，地址 \(device.ip)" : "新设备，需要输入配对码")")
         .accessibilityHint(state == .alive ? "选择或取消文件发送目标" : "输入配对码并连接")
     }
 
@@ -467,6 +468,7 @@ private struct MacFileDrop: View {
         .disabled(connectedTargets.isEmpty)
         .accessibilityLabel(connectedTargets.isEmpty ? "尚未选择已连接设备" : "选择文件或文件夹，\(targetLabel)")
         .dropDestination(for: URL.self) { urls, _ in
+            logFlow("MAC-DROP-RECEIVED", "urls=\(urls.count)|first=\(urls.first.map { basenameForLog($0.path) } ?? "")")
             model.sendDroppedFiles(urls)
             return true
         }
@@ -485,18 +487,52 @@ private enum HistoryStatusFilter: String, CaseIterable, Identifiable {
 private struct TaskControlRow: View {
     let model: TransferViewModel
     let item: TransferListItem
+
+    /// 当前任务行与 Mac 历史行使用同一套图标和“箭头 + 方向”语义；
+    /// 只有进入终态（理论上会立刻迁到历史列表）才收起进度条。
+    private var showsProgress: Bool {
+        switch item.state {
+        case .done, .failed, .cancelled: return false
+        default: return true
+        }
+    }
+
     var body: some View {
-        HStack(spacing: 12) {
-            Text(item.fileType.isEmpty ? "FILE" : item.fileType).font(.system(size: 10, weight: .bold)).foregroundStyle(MacAppTheme.accent).frame(width: 42, height: 42).background(MacAppTheme.blueSurface, in: RoundedRectangle(cornerRadius: 11))
-            VStack(alignment: .leading, spacing: 5) { Text(item.fileName).font(.system(size: 13, weight: .bold)).lineLimit(1); Text("\(item.direction.rawValue)到 \(item.peerName) · \(item.detail)").font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(1) }.frame(maxWidth: .infinity, alignment: .leading)
-            ProgressView(value: item.progress).frame(width: 180)
-            Text(item.state.rawValue).font(.system(size: 10, weight: .semibold)).frame(width: 64)
-            Button { model.togglePause(item) } label: { Image(systemName: item.state == .paused ? "play.fill" : "pause.fill") }
-                .buttonStyle(LiquidIconButtonStyle())
-                .accessibilityLabel(item.state == .paused ? "继续 \(item.fileName)" : "暂停 \(item.fileName)")
-            Button { model.cancel(item) } label: { Image(systemName: "xmark") }
-                .buttonStyle(LiquidIconButtonStyle())
-                .accessibilityLabel("取消 \(item.fileName)")
+        // 与手机端同构：图标/文字/按钮占第一行，进度条独占第二行并铺满整张卡片。
+        // 旧实现把进度条塞进文字列并限制 maxWidth 260，长任务看起来像永远传不完。
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                TransferKindBadge(kind: fileKind(of: item.fileName, fileType: item.fileType))
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(item.fileName).font(.system(size: 13, weight: .bold)).lineLimit(1).help(item.fileName)
+                        Spacer()
+                        Text(item.state.rawValue).font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(transferStateColor(item.state))
+                    }
+                    HStack(spacing: 5) {
+                        TransferDirectionArrow(direction: item.direction)
+                        Text("\(item.direction.rawValue)到 \(item.peerName) · \(item.detail)").lineLimit(1)
+                        Spacer()
+                        Text(item.timeText)
+                    }
+                    .font(.system(size: 11, weight: .medium)).foregroundStyle(Color.primary.opacity(0.68))
+                }
+                Button { model.togglePause(item) } label: { Image(systemName: item.state == .paused ? "play.fill" : "pause.fill") }
+                    .buttonStyle(LiquidIconButtonStyle())
+                    .accessibilityLabel(item.state == .paused ? "继续 \(item.fileName)" : "暂停 \(item.fileName)")
+                Button { model.cancel(item) } label: { Image(systemName: "xmark") }
+                    .buttonStyle(LiquidIconButtonStyle())
+                    .accessibilityLabel("取消 \(item.fileName)")
+            }
+            // 传输中始终显示进度条（0% 也保留可见轨道），完成后由历史行接管、不再显示。
+            if showsProgress {
+                ProgressView(value: min(max(item.progress, 0), 1))
+                    .progressViewStyle(MacTransferProgressStyle())
+                    .frame(maxWidth: .infinity)
+                    .accessibilityLabel("\(item.fileName) 传输进度")
+                    .accessibilityValue("\(Int(min(max(item.progress, 0), 1) * 100))%")
+            }
         }
         .padding(12)
         .glassCard(radius: 16)
@@ -509,6 +545,25 @@ private struct TaskControlRow: View {
             Button("取消此任务", role: .destructive) { model.cancel(item) }
             Button("取消并删除可恢复数据", role: .destructive) { model.cancel(item, deletePartial: true) }
         }
+    }
+}
+
+/// 当前任务的进度条样式：固定 6pt 高度，轨道和填充都是胶囊，宽度完全由父视图决定。
+/// 系统默认线性样式在 macOS 上偏细、高度不可控；自定义样式仍保留 ProgressView 的
+/// 无障碍进度语义（VoiceOver 会朗读行内设置的 accessibilityValue）。
+private struct MacTransferProgressStyle: ProgressViewStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        let fraction = min(max(configuration.fractionCompleted ?? 0, 0), 1)
+        GeometryReader { proxy in
+            ZStack(alignment: .leading) {
+                Capsule(style: .continuous)
+                    .fill(Color.primary.opacity(0.10))
+                Capsule(style: .continuous)
+                    .fill(MacAppTheme.accent)
+                    .frame(width: max(proxy.size.width * CGFloat(fraction), fraction > 0 ? 6 : 0))
+            }
+        }
+        .frame(height: 6)
     }
 }
 

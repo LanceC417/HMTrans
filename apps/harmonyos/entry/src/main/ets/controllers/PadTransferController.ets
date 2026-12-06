@@ -4,6 +4,7 @@ import { picker } from '@kit.CoreFileKit'
 import { DeviceInfo, FileMeta } from '../common/Protocol'
 import { formatBytes, nowText } from '../common/Formatters'
 import { errorText } from '../common/ErrorText'
+import { logFlow } from '../common/TransferLog'
 import {
   TransferDirection,
   TransferListItem,
@@ -17,6 +18,10 @@ import { StagingStorageService } from '../services/StagingStorageService'
 import { TcpTransferService } from '../services/TcpTransferService'
 import { TransferStateService } from '../services/TransferStateService'
 import { TransferStore } from '../persistence/TransferStore'
+
+/** 自动续传退避序列：2s → 5s → 10s → 20s → 30s 封顶，直到任务完成/取消/超次数。 */
+const AUTOMATIC_RESUME_DELAYS_MS: Array<number> = [2000, 5000, 10000, 20000, 30000]
+const MAX_AUTOMATIC_RESUME_ATTEMPTS: number = 30
 
 /**
  * ArkUI 页面实现的最小桥接接口。控制器负责传输决策，页面仍是响应式界面状态的唯一来源。
@@ -40,7 +45,13 @@ export interface PadTransferHost {
   runOnUi(task: () => void): void
   persistTransferState(immediate?: boolean): void
   updateBackgroundTransferActivity(active: boolean): void
+  /**
+   * 按当前任务集合重建后台保活与进度通知卡片（force 用于必须立即刷新的终态/启动恢复）。
+   * 声明为可选方法：测试替身等轻量 Host 不必关心后台任务；页面实现后即可生效。
+   */
+  syncBackgroundTransferState?: (force?: boolean) => void
   resumeWaitingTransfers(device: DeviceInfo): void
+  scheduleWaitingTransferRetry(id: string): void
   confirmCancellation(title: string, message: string): Promise<number>
   showToast(message: string): void
 }
@@ -72,6 +83,7 @@ export class PadTransferController {
   private transferStateService: TransferStateService
   private outgoingCoordinator: OutgoingTransferCoordinator
   private automaticResumeTimers: Map<string, number> = new Map()
+  private automaticResumeAttempts: Map<string, number> = new Map()
 
   constructor(
     host: PadTransferHost,
@@ -137,10 +149,17 @@ export class PadTransferController {
   }
 
   private currentSendTargets(): Array<DeviceInfo> {
-    const selectedTargets = this.host.connectedDevices.filter((device: DeviceInfo) =>
+    // 同一设备可能因多个网络地址被发现为重复条目；按稳定 ID 去重，避免一次发送生成多条相同任务。
+    const seenIds: Array<string> = []
+    const devices = this.host.connectedDevices.filter((device: DeviceInfo) => {
+      if (seenIds.indexOf(device.deviceId) >= 0) return false
+      seenIds.push(device.deviceId)
+      return true
+    })
+    const selectedTargets = devices.filter((device: DeviceInfo) =>
       this.host.selectedDeviceIds.indexOf(device.deviceId) >= 0)
     return selectedTargets.length > 0 ? selectedTargets :
-      (this.host.connectedDevices.length === 1 ? this.host.connectedDevices : [])
+      (devices.length === 1 ? devices : [])
   }
 
   transferTargetLabel(): string {
@@ -176,14 +195,22 @@ export class PadTransferController {
   }
 
   upsertCurrentTransfer(item: TransferListItemOptions): void {
+    // 已完成的任务不能再以同一个 id 回到当前列表：同 id 同时出现在当前与历史会让 Repeat
+    // 出现重复键（ArkUI 要求键值唯一，否则渲染/顺序异常）。重复的进度/回执回调直接忽略。
+    if (this.host.historyTransfers.some((row: TransferListItem) => row.id === item.id)) {
+      return
+    }
     this.host.currentTransfers = this.transferStateService.upsert(this.host.currentTransfers, item,
       this.host.activeTransferDeviceIds.get(item.id) ?? this.host.selectedDeviceId)
     this.host.persistTransferState(true)
+    this.syncBackgroundState(true)
   }
 
   updateCurrentTransfer(id: string, progress: number, detail: string): void {
     this.transferStateService.updateProgress(this.host.currentTransfers, id, progress, detail)
     this.host.persistTransferState()
+    // 节流在 BackgroundTransferService 内完成（>=1s 或进度变化 >=1%），这里只负责同步状态快照。
+    this.syncBackgroundState(false)
   }
 
   toggleTransferPause(item: TransferListItem): void {
@@ -235,8 +262,14 @@ export class PadTransferController {
     else this.transferService.cancelTransfer(item.id)
     this.host.activeTransferDeviceIds.delete(item.id)
     this.host.currentTransfers = this.host.currentTransfers.filter((row: TransferListItem) => row.id !== item.id)
-    this.appendHistory(item.copyWith(item.progress, '用户取消', TransferState.Cancelled, nowText()),
-      item.deviceId.length > 0 ? item.deviceId : this.host.selectedDeviceId)
+    // 取消是同一任务的终态：在原对象上收敛，避免同 id 新对象触发 Repeat 键值复用冻结。
+    item.state = TransferState.Cancelled
+    item.detail = '用户取消'
+    item.timeText = nowText()
+    // 取消也是终态：完成时刻在入历史前定格，appendHistory 不会再改写它。
+    item.updatedAt = Date.now()
+    this.appendHistory(item, item.deviceId.length > 0 ? item.deviceId : this.host.selectedDeviceId)
+    this.syncBackgroundState(true)
   }
 
   confirmCancelTransfer(item: TransferListItem): void {
@@ -271,22 +304,74 @@ export class PadTransferController {
   }
 
   markCurrentTransferState(id: string, state: TransferState, detail: string): void {
+    logFlow('UI-STATE', `transferId=${id}|state=${state}|detail=${detail}`)
     this.transferStateService.mark(this.host.currentTransfers, id, state, detail)
     this.host.persistTransferState(true)
+    this.syncBackgroundState(true)
   }
 
+  /**
+   * 用真正开始发送时的完整任务信息补全准备阶段占位任务。
+   * 必须原地更新 @Trace 字段：同 id 换新对象不会触发 Repeat/V2 刷新。
+   */
+  private mergePreparedTransfer(item: TransferListItem, options: TransferListItemOptions): void {
+    item.fileName = options.fileName
+    item.peerName = options.peerName
+    item.fileSize = options.fileSize
+    item.fileType = options.fileType
+    item.localPath = options.localPath
+    item.stagingPath = options.stagingPath
+    item.sourceSize = options.sourceSize ?? options.fileSize
+    item.sourceFileCount = options.sourceFileCount ?? item.sourceFileCount
+    item.groupId = options.groupId ?? item.groupId
+    item.updatedAt = Date.now()
+  }
+
+  /** 供网络层在「续传尝试同步抛错」后重新排期，避免一次失败就把任务永久停在等待重连。 */
+  rescheduleWaitingTransfer(id: string): void {
+    this.scheduleAutomaticResume(id)
+  }
+
+  /**
+   * 「等待重连」必须能自愈，不能只试一次。
+   *
+   * 旧实现只安排一次 2 秒后的续传：如果那一刻设备恰好不在 freshDevices（发现包丢失、
+   * 链路抖动、Mac 正在重启接收服务），候选过滤为空，之后就再也不会重试——任务永久停在
+   * 等待重连，只能手动点继续。现在改为退避重试循环，直到任务完成、取消或次数耗尽。
+   */
   scheduleAutomaticResume(id: string): void {
-    this.clearAutomaticResume(id)
+    // 只换定时器，不重置退避计数：每次失败都会再次进入这里，计数必须延续。
+    this.clearAutomaticResumeTimer(id)
+    const attempt = this.automaticResumeAttempts.get(id) ?? 0
+    if (attempt >= MAX_AUTOMATIC_RESUME_ATTEMPTS) {
+      logFlow('OUT-RESUME-GIVEUP', `transferId=${id}|attempts=${attempt}`)
+      return
+    }
+    const delay = AUTOMATIC_RESUME_DELAYS_MS[Math.min(attempt, AUTOMATIC_RESUME_DELAYS_MS.length - 1)]
     const timer = setTimeout(() => {
       this.automaticResumeTimers.delete(id)
-      const waiting = this.host.currentTransfers.some((item: TransferListItem) =>
-        item.id === id && item.state === TransferState.Waiting)
       const item = this.host.currentTransfers.find((row: TransferListItem) => row.id === id)
-      const device = item ? this.matchingDevice(item) : undefined
-      if (waiting && device && !this.host.activeTransferDeviceIds.has(id)) {
-        this.host.resumeWaitingTransfers(device)
+      if (!item || item.state !== TransferState.Waiting) {
+        this.automaticResumeAttempts.delete(id)
+        return
       }
-    }, 2000)
+      if (this.host.activeTransferDeviceIds.has(id)) {
+        // 手动继续/上一轮尝试已经在跑，等它自己收敛，这里只保留下一轮兜底。
+        this.scheduleAutomaticResume(id)
+        return
+      }
+      const device = this.matchingDevice(item)
+      this.automaticResumeAttempts.set(id, attempt + 1)
+      if (!device) {
+        // 设备暂时不可见：保持等待并继续退避重试，等它重新出现在附近设备里。
+        logFlow('OUT-RESUME-PENDING', `transferId=${id}|attempt=${attempt}`)
+        this.scheduleAutomaticResume(id)
+        return
+      }
+      logFlow('OUT-RESUME-AUTO', `transferId=${id}|attempt=${attempt}`)
+      this.host.resumeWaitingTransfers(device)
+      this.scheduleAutomaticResume(id)
+    }, delay)
     this.automaticResumeTimers.set(id, timer)
   }
 
@@ -294,6 +379,12 @@ export class PadTransferController {
   clearLifecycleTimers(): void {
     this.automaticResumeTimers.forEach((timer: number) => clearTimeout(timer))
     this.automaticResumeTimers.clear()
+    this.automaticResumeAttempts.clear()
+  }
+
+  /** 把当前任务集合交给后台服务：连续任务保活与进度通知都由任务状态驱动。 */
+  private syncBackgroundState(force: boolean = false): void {
+    this.host.syncBackgroundTransferState?.(force)
   }
 
   completeTransfer(id: string, success: boolean, detail: string, localPath?: string): void {
@@ -302,8 +393,11 @@ export class PadTransferController {
     this.host.activeTransferDeviceIds.delete(id)
     const result = this.transferStateService.complete(this.host.currentTransfers, id, success, detail, localPath,
       historyDeviceId)
+    logFlow('UI-COMPLETE', `transferId=${id}|success=${success}|found=${result.historyItem !== undefined}|detail=${detail}`)
     this.host.currentTransfers = result.current
     if (result.historyItem) this.appendHistory(result.historyItem, historyDeviceId)
+    // 完成/失败是终态：立即收敛后台保活与通知，不能再等节流窗口。
+    this.syncBackgroundState(true)
   }
 
   appendHistory(item: TransferListItem, deviceId: string): void {
@@ -317,8 +411,10 @@ export class PadTransferController {
     return this.host.selectedDeviceId
   }
 
-  async markReceivedFilePublished(transferId: string, _fileName: string, _path: string): Promise<void> {
-    this.updateHistoryDetail(transferId, '已保存到下载目录 HMTrans')
+  async markReceivedFilePublished(transferId: string, _fileName: string, path: string): Promise<void> {
+    // 把真实发布路径带回历史记录：完成回调里 localPath 已写入，这里也把路径放进前缀，
+    // 旧记录或 localPath 缺失时展示层仍能解析出 Download/HMTrans，不再只说“下载目录”。
+    this.updateHistoryDetail(transferId, path.length > 0 ? `已保存到 ${path}` : '已保存到接收目录')
   }
 
   updateHistoryDetail(id: string, detailPrefix: string): void {
@@ -342,7 +438,11 @@ export class PadTransferController {
       },
       onBegin: (options: TransferListItemOptions, deviceId: string) => {
         this.host.activeTransferDeviceIds.set(options.id, deviceId)
-        if (this.host.currentTransfers.some((item: TransferListItem) => item.id === options.id)) {
+        const existing = this.host.currentTransfers.find((item: TransferListItem) => item.id === options.id)
+        if (existing) {
+          // 准备阶段只是占位任务（只有名字）；真正开始发送时必须补齐 stagingPath、
+          // 真实大小与源统计，否则「等待重连」后的自动续传找不到暂存源，任务会永久卡住。
+          this.mergePreparedTransfer(existing, options)
           this.markCurrentTransferState(options.id, TransferState.Preparing, '正在协商断点')
         } else {
           options.timeText = nowText()
@@ -351,6 +451,8 @@ export class PadTransferController {
         this.refreshOutgoingUi()
       },
       onProgress: (id: string, current: number, total: number) => {
+        // 收到真实字节进度说明连接已恢复，重置自动续传的退避计数。
+        this.automaticResumeAttempts.delete(id)
         const progress = total > 0 ? Math.floor(current / total * 100) : 100
         this.updateCurrentTransfer(id, progress, this.progressDetail(id, current, total))
         this.refreshOutgoingUi()
@@ -368,16 +470,33 @@ export class PadTransferController {
       onWaiting: (id: string, detail: string) => {
         this.host.activeTransferDeviceIds.delete(id)
         this.transferStore.recordDiagnostic('TRN-SEND-INT', detail, id).catch(() => {})
-        this.markCurrentTransferState(id, TransferState.Waiting, '连接中断，已保存断点')
+        const message = detail.length > 0 ? `等待重连：${detail}` : '连接中断，已保存断点'
+        this.markCurrentTransferState(id, TransferState.Waiting, message)
         this.scheduleAutomaticResume(id)
         this.refreshOutgoingUi()
       },
-      onActivity: (active: boolean) => this.host.updateBackgroundTransferActivity(active),
+      // 发送/准备阶段的起止不再用独立引用计数：任务状态（准备中/传输中）已经是唯一事实来源，
+      // 连续任务由 syncBackgroundState 统一驱动，避免 onActivity 与任务状态两套计数互相泄漏。
+      onActivity: (_active: boolean) => this.syncBackgroundState(true),
       onPreparationFailure: (options: TransferListItemOptions, deviceId: string, detail: string) => {
         this.host.activeTransferDeviceIds.set(options.id, deviceId)
         options.timeText = nowText()
         this.upsertCurrentTransfer(options)
         this.completeTransfer(options.id, false, detail)
+        this.refreshOutgoingUi()
+      },
+      onPreparationProgress: (id: string, deviceId: string, status: string) => {
+        this.host.activeTransferDeviceIds.set(id, deviceId)
+        this.markCurrentTransferState(id, TransferState.Preparing, status)
+        this.refreshOutgoingUi()
+      },
+      onVerifying: (id: string) => {
+        this.markCurrentTransferState(id, TransferState.Verifying, 'Mac 正在校验文件')
+        this.refreshOutgoingUi()
+      },
+      onVerified: (id: string) => {
+        // 对端成功回执到达即可收敛；后续 ACK/关连接失败不能再改回等待重连。
+        this.completeTransfer(id, true, '发送完成，Mac 校验通过')
         this.refreshOutgoingUi()
       },
       isSourceReferenced: (path: string) => this.host.currentTransfers.some((item: TransferListItem) =>
@@ -391,6 +510,11 @@ export class PadTransferController {
   }
 
   private clearAutomaticResume(id: string): void {
+    this.clearAutomaticResumeTimer(id)
+    this.automaticResumeAttempts.delete(id)
+  }
+
+  private clearAutomaticResumeTimer(id: string): void {
     const timer = this.automaticResumeTimers.get(id)
     if (timer !== undefined) clearTimeout(timer)
     this.automaticResumeTimers.delete(id)

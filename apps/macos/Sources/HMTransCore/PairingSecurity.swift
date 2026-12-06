@@ -195,13 +195,18 @@ public func authenticatedFileMeta(_ meta: FileMeta, sharedSecret: String) throws
         resumeSupported: meta.resumeSupported, sourceKind: meta.sourceKind, payloadKind: meta.payloadKind,
         sourceName: meta.sourceName, sourceSize: meta.sourceSize, sourceFileCount: meta.sourceFileCount,
         senderFingerprint: meta.senderFingerprint, authenticationVersion: hmTransSecurityVersion,
-        authenticationId: authenticationID, issuedAt: issuedAt, signature: ""
+        authenticationId: authenticationID, issuedAt: issuedAt, signature: "",
+        manifestSize: meta.manifestSize, entryCount: meta.entryCount, treeVersion: meta.treeVersion,
+        dedupe: meta.dedupe
     )
     let signature = try hmTransAuthenticationCode(
         sharedSecret: sharedSecret,
         purpose: "file-transfer-auth-v1",
         canonicalText: unsigned.canonicalAuthenticationText
     )
+    // 目录树字段必须原样带过去：签名重算会重建整个对象，漏掉它们会让接收端
+    // 读不到清单长度而直接判定「目录树清单大小非法」。它们不参与认证文本，
+    // 因此补齐不影响与旧版本的签名互验。
     return FileMeta(
         type: unsigned.type, app: unsigned.app, version: unsigned.version, transferId: unsigned.transferId,
         senderDeviceId: unsigned.senderDeviceId, senderName: unsigned.senderName,
@@ -210,8 +215,79 @@ public func authenticatedFileMeta(_ meta: FileMeta, sharedSecret: String) throws
         resumeSupported: unsigned.resumeSupported, sourceKind: unsigned.sourceKind, payloadKind: unsigned.payloadKind,
         sourceName: unsigned.sourceName, sourceSize: unsigned.sourceSize, sourceFileCount: unsigned.sourceFileCount,
         senderFingerprint: unsigned.senderFingerprint, authenticationVersion: unsigned.authenticationVersion,
-        authenticationId: unsigned.authenticationId, issuedAt: unsigned.issuedAt, signature: signature
+        authenticationId: unsigned.authenticationId, issuedAt: unsigned.issuedAt, signature: signature,
+        manifestSize: unsigned.manifestSize, entryCount: unsigned.entryCount,
+        treeVersion: unsigned.treeVersion, dedupe: unsigned.dedupe
     )
+}
+
+// MARK: - tree-v2 逐条目哈希认证
+
+/// tree-v2 的哈希尾帧不随清单一起被 file_meta 签名覆盖，因此必须单独认证；
+/// 字段拼接规则与 file_meta 认证文本一致（UTF-8 字节长度 + 冒号 + 原值，用竖线连接）。
+public func treeEntryAuthenticationText(
+    transferId: String,
+    index: Int,
+    path: String,
+    size: Int64,
+    sha256: String
+) -> String {
+    [transferId, String(index), path, String(size), sha256]
+        .map { "\($0.utf8.count):\($0)" }
+        .joined(separator: "|")
+}
+
+public func authenticateTreeEntry(
+    sharedSecret: String,
+    transferId: String,
+    index: Int,
+    path: String,
+    size: Int64,
+    sha256: String
+) throws -> TreeEntryResult {
+    let signature = try hmTransAuthenticationCode(
+        sharedSecret: sharedSecret,
+        purpose: "tree-entry-auth-v1",
+        canonicalText: treeEntryAuthenticationText(
+            transferId: transferId,
+            index: index,
+            path: path,
+            size: size,
+            sha256: sha256
+        )
+    )
+    return TreeEntryResult(
+        transferId: transferId,
+        index: index,
+        sha256: sha256,
+        signature: signature
+    )
+}
+
+public func verifyTreeEntryAuthentication(
+    _ result: TreeEntryResult,
+    transferId: String,
+    path: String,
+    size: Int64,
+    sharedSecret: String
+) -> Bool {
+    guard result.type == "tree_entry",
+          result.transferId == transferId,
+          result.sha256.count == 64,
+          let signature = result.signature,
+          let expected = try? hmTransAuthenticationCode(
+              sharedSecret: sharedSecret,
+              purpose: "tree-entry-auth-v1",
+              canonicalText: treeEntryAuthenticationText(
+                  transferId: transferId,
+                  index: result.index,
+                  path: path,
+                  size: size,
+                  sha256: result.sha256
+              )
+          )
+    else { return false }
+    return hmTransSecureHexEquals(signature, expected)
 }
 
 public func verifyFileMetaAuthentication(
