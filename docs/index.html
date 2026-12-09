@@ -10,7 +10,7 @@
     <link rel="preload" as="image" href="site-assets/favicon.png?v=20261209-1" fetchpriority="high">
     <link rel="preload" as="image" href="site-assets/device-macbook.png">
     <link rel="preload" as="image" href="site-assets/device-matepad.png">
-    <link rel="stylesheet" href="site-assets/styles.css?v=20261209-1">
+    <link rel="stylesheet" href="site-assets/styles.css?v=0.3.8">
   </head>
   <body>
     <a class="skip-link" href="#main-content">跳到主要内容</a>
@@ -22,6 +22,7 @@
       <nav class="site-nav" aria-label="主导航">
         <a href="#download">下载</a>
         <a href="#features">特点</a>
+        <a href="#screenshots">界面</a>
         <a href="#platforms">平台</a>
         <a href="connection-help.html">连接帮助</a>
         <a href="privacy.html">隐私</a>
@@ -31,8 +32,8 @@
 
     <aside class="site-notice" aria-label="发布状态">
       <div>
-        <strong>Mac 版 v0.3.7</strong>
-        <span>本次修复 Mac 向 HarmonyOS 发送文件夹时偶发的条目校验失败。修复在 HarmonyOS 接收端；华为应用市场可下载的版本以市场实际显示为准。</span>
+        <strong>v0.3.8 更新</strong>
+        <span>优化 HarmonyOS 的沉浸光感，并给三个主页面的滚动内容留出胶囊上方的操作空间。Mac 同步版本，HarmonyOS 可下载版本以应用市场为准。</span>
       </div>
       <a href="connection-help.html">连不上时先看这里</a>
     </aside>
@@ -73,7 +74,7 @@
       <section class="status-band" aria-label="版本状态">
         <div>
           <strong>当前状态</strong>
-          <span>Mac 版 v0.3.7 · HarmonyOS 版以华为应用市场显示为准</span>
+          <span>Mac 版 v0.3.8 · HarmonyOS 版以华为应用市场显示为准</span>
         </div>
         <div>
           <strong>传输方式</strong>
@@ -129,6 +130,40 @@
         </div>
       </section>
 
+      <section id="screenshots" class="section preview-section" aria-labelledby="preview-title">
+        <div class="section-heading">
+          <p class="eyebrow">界面预览</p>
+          <h2 id="preview-title">真机界面</h2>
+          <p>截图来自真机。设备名称、配对信息及传输记录等已脱敏，仅作演示。</p>
+        </div>
+        <div class="preview-grid">
+          <figure class="preview-card">
+            <a href="site-assets/preview-connection.png" aria-label="查看连接页完整截图">
+              <img src="site-assets/preview-connection.png" width="1257" height="2048" alt="连接页展示配对和附近设备，并可选择文件发送" loading="lazy" decoding="async">
+            </a>
+            <figcaption>连接</figcaption>
+          </figure>
+          <figure class="preview-card">
+            <a href="site-assets/preview-casting.png" aria-label="查看投屏界面完整截图">
+              <img src="site-assets/preview-casting.png" width="1257" height="2048" alt="手机向 Mac 投屏时的界面" loading="lazy" decoding="async">
+            </a>
+            <figcaption>投屏</figcaption>
+          </figure>
+          <figure class="preview-card">
+            <a href="site-assets/preview-history.png" aria-label="查看传输历史完整截图">
+              <img src="site-assets/preview-history.png" width="1257" height="2048" alt="历史页按状态查看传输记录" loading="lazy" decoding="async">
+            </a>
+            <figcaption>历史</figcaption>
+          </figure>
+          <figure class="preview-card">
+            <a href="site-assets/preview-settings.png" aria-label="查看设置页完整截图">
+              <img src="site-assets/preview-settings.png" width="1257" height="2048" alt="设置页显示接收、发现和网络诊断等选项" loading="lazy" decoding="async">
+            </a>
+            <figcaption>设置</figcaption>
+          </figure>
+        </div>
+      </section>
+
       <section id="platforms" class="section split-section">
         <div class="platform-copy">
           <p class="eyebrow">支持平台</p>
@@ -164,7 +199,7 @@
               <img src="site-assets/device-macbook.png" alt="" width="96" height="96" loading="lazy" decoding="async">
               <div>
                 <h3>macOS</h3>
-                <p>v0.3.7，适用于 macOS 26 及以上。安装包仅使用 ad-hoc 本地签名，没有 Developer ID，未经 Apple 公证；首次打开可能需要右键打开或在“隐私与安全性”中允许。</p>
+                <p>v0.3.8，适用于 macOS 26 及以上。安装包仅使用 ad-hoc 本地签名，没有 Developer ID，未经 Apple 公证；首次打开可能需要右键打开或在“隐私与安全性”中允许。</p>
               </div>
             </div>
             <div class="download-actions">
@@ -195,7 +230,7 @@
       <section class="section roadmap">
         <div class="section-heading">
           <p class="eyebrow">版本状态</p>
-          <h2>v0.3.7：文件夹接收稳定性修复</h2>
+          <h2>v0.3.8：鸿蒙沉浸光感与底部留白</h2>
         </div>
         <div class="roadmap-grid">
           <article class="roadmap-item active">
@@ -227,6 +262,11 @@
             <span>v0.3.5 · 投屏</span>
             <h3>HarmonyOS 设备单向投屏到 Mac</h3>
             <p>Mac 原生标题栏保留置顶和停止，系统窗口控件负责全屏。</p>
+          </article>
+          <article class="roadmap-item active">
+            <span>v0.3.8</span>
+            <h3>鸿蒙界面细节</h3>
+            <p>三个主页面滚动到底时都与底部胶囊保留 20 vp 净距；系统提示和确认弹窗的原生材质更通透，底部胶囊保留精致光学档。</p>
           </article>
           <article class="roadmap-item active">
             <span>v0.3.7</span>

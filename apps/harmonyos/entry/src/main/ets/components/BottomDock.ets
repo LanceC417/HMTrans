@@ -1,5 +1,10 @@
 import { DividerMode, HdsTabs, hdsMaterial } from '@kit.UIDesignKit'
 
+const DOCK_BAR_HEIGHT_VP: number = 52
+const DOCK_BOTTOM_MARGIN_VP: number = 24
+// From the shared main layout bottom to the top of the visible capsule, not its 88vp host.
+export const BOTTOM_DOCK_TOP_INSET_VP: number = DOCK_BAR_HEIGHT_VP + DOCK_BOTTOM_MARGIN_VP
+
 /**
  * HarmonyOS 6.1 原生悬浮标签栏。沉浸光感材质和 EXQUISITE 精致光学等级由系统提供，
  * 不使用手工绘制的模糊背景层。
@@ -30,14 +35,14 @@ export struct BottomDock {
     .backgroundColor(Color.Transparent)
     .vertical(false)
     .barMode(BarMode.Fixed)
-    .barHeight(52)
+    .barHeight(DOCK_BAR_HEIGHT_VP)
     .barOverlap(true)
     .divider({ mode: DividerMode.NONE })
     .scrollable(false)
     .barFloatingStyle({
       barWidth: { smallWidth: 228, mediumWidth: 228, largeWidth: 228 },
       barSideMargin: 16,
-      barBottomMargin: 24,
+      barBottomMargin: DOCK_BOTTOM_MARGIN_VP,
       // 系统沉浸胶囊需要有效的遮罩高度才能绘制材质；高度为 0 时只剩图标。
       // 保留 88vp 绘制区域但使用透明遮罩，可恢复胶囊，同时避免浅色页面出现实体色矩形。
       gradientMask: { maskColor: Color.Transparent, maskHeight: 88 },
@@ -46,7 +51,8 @@ export struct BottomDock {
         materialType: hdsMaterial.MaterialType.IMMERSIVE,
         materialLevel: hdsMaterial.MaterialLevel.EXQUISITE,
       },
-      thermoCtrl: true,
+      // 不主动启用组件样式热调节，系统和硬件自身的限制仍由系统管理。
+      thermoCtrl: false,
     })
     .onChange((index: number) => {
       const page = this.pageAt(index)

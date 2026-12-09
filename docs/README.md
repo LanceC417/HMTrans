@@ -3,7 +3,7 @@
 | 类型 | 内容 |
 | --- | --- |
 | 产品 | [项目说明](项目说明.md)：能力、兼容范围与边界 |
-| 发布 | [版本历史](版本历史.md) · [v0.3.7 发布说明](release-notes/v0.3.7.md) |
+| 发布 | [版本历史](版本历史.md) · [v0.3.8 发布说明](release-notes/v0.3.8.md) |
 | 开发 | [macOS](../apps/macos/README.md) · [HarmonyOS](../apps/harmonyos/README.md) · [HarmonyOS 受限权限与签名](ACL权限说明.md) |
 | 计划 | [下一发布版本规划](下一发布版本规划.md) · [实况窗设计与验收](锁屏实况窗设计.md) |
 | 官网 | [首页](https://hmt.tppc.top/) · [连接排查](https://hmt.tppc.top/connection-help.html) · [隐私政策](https://hmt.tppc.top/privacy.html) |

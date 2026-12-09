@@ -9,8 +9,8 @@ CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 # 构建号跟随候选版，不随 Git 提交数变化；发布流水线仍可显式覆盖。
-VERSION="${HMT_VERSION:-0.3.7}"
-BUILD_NUMBER="${HMT_BUILD_NUMBER:-21}"
+VERSION="${HMT_VERSION:-0.3.8}"
+BUILD_NUMBER="${HMT_BUILD_NUMBER:-23}"
 
 if [ -z "${DEVELOPER_DIR:-}" ]; then
   if [ -d "/Applications/Xcode-beta.app/Contents/Developer" ]; then
@@ -58,7 +58,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key>
   <string>26.0</string>
   <key>NSLocalNetworkUsageDescription</key>
-  <string>用于在同一局域网内发现 MatePad、传输文件并接收已配对设备发起的屏幕投放，数据不会上传云端。</string>
+  <string>用于在同一局域网内发现 HarmonyOS 设备、传输文件并接收已配对设备发起的屏幕投放，数据不会上传云端。</string>
   <key>NSLocationUsageDescription</key>
   <string>用于显示当前连接的 Wi-Fi 网络名称，网络信息只在本机使用。</string>
   <key>CFBundleDocumentTypes</key>

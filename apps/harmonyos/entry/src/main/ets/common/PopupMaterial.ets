@@ -14,7 +14,8 @@ export function popupPanelMaterial(): SystemUiMaterial | undefined {
   if (deviceInfo.apiAvailable('26.0.0')) {
     if (immersiveAvailable()) {
       try {
-        return new uiMaterial.ImmersiveMaterial({ style: uiMaterial.ImmersiveStyle.ULTRA_THICK, applyShadow: true })
+        // ArkUI lets apps choose thickness, not the device material level. Ultra-thin favors refraction.
+        return new uiMaterial.ImmersiveMaterial({ style: uiMaterial.ImmersiveStyle.ULTRA_THIN, applyShadow: true })
       } catch (_) { return undefined }
     }
   }
@@ -65,9 +66,7 @@ export function showPopupMessage(context: UIContext, message: string): void {
   }
   if (deviceInfo.apiAvailable('26.0.0') && immersiveAvailable()) {
     try {
-      options.systemMaterial = new uiMaterial.ImmersiveMaterial({
-        style: uiMaterial.ImmersiveStyle.THIN, applyShadow: true,
-      })
+      options.systemMaterial = popupPanelMaterial()
       context.getPromptAction().showToast(options)
       return
     } catch (_) { options.systemMaterial = undefined }

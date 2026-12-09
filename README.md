@@ -16,7 +16,7 @@ HMTrans 是 macOS 和 HarmonyOS 之间的局域网文件互传与投屏工具。
 ## 文档
 
 - [项目与功能边界](docs/项目说明.md)
-- [版本历史](docs/版本历史.md) · [v0.3.7 更新说明](docs/release-notes/v0.3.7.md)
+- [版本历史](docs/版本历史.md) · [v0.3.8 更新说明](docs/release-notes/v0.3.8.md)
 - [Mac 开发与打包](apps/macos/README.md) · [HarmonyOS 开发与签名](apps/harmonyos/README.md)
 - [文档索引与维护规则](docs/README.md)
 

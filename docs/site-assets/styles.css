@@ -384,6 +384,67 @@ h3 {
   gap: 16px;
 }
 
+.preview-section {
+  padding-top: 0;
+  scroll-margin-top: 88px;
+}
+
+.preview-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+}
+
+@media (max-width: 1040px) {
+  .preview-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 520px) {
+  .preview-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.preview-card {
+  display: grid;
+  grid-template-rows: 1fr auto;
+  gap: 12px;
+  min-width: 0;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.preview-card a {
+  display: grid;
+  place-items: center;
+  min-width: 0;
+  aspect-ratio: 2 / 3;
+  border-radius: 6px;
+  background: var(--surface-soft);
+}
+
+.preview-card a:focus-visible {
+  outline: 2px solid var(--green);
+  outline-offset: 3px;
+}
+
+.preview-card img {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  object-fit: contain;
+}
+
+.preview-card figcaption {
+  font-weight: 800;
+  text-align: center;
+}
+
 .download-grid {
   display: grid;
   grid-template-columns: repeat(2, 1fr);

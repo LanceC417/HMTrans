@@ -13,7 +13,7 @@ import {
 import { PadConnectionPage } from '../components/ConnectionPage'
 import { HistorySelectionBar, TransferHistoryPage } from '../components/TransferHistoryPage'
 import { PadSettingsPage } from '../components/SettingsPage'
-import { BottomDock } from '../components/BottomDock'
+import { BottomDock, BOTTOM_DOCK_TOP_INSET_VP } from '../components/BottomDock'
 import { PadPrivacyBlankPage } from '../components/PrivacyBlankPage'
 import {
   CastSettingsOverlay,
@@ -316,7 +316,6 @@ struct Index {
         .scrollable(ScrollDirection.Vertical)
         .scrollBar(BarState.Off)
         .backgroundColor($r('app.color.app_background'))
-        .padding({ bottom: this.historySelectionMode ? 0 : 92 })
         .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
       }
       .width('100%').height('100%')
@@ -423,7 +422,9 @@ struct Index {
     .alignItems(HorizontalAlign.Start)
     .justifyContent(FlexAlign.Start)
     .padding({ left: this.compactLayout ? 18 : 30, right: this.compactLayout ? 18 : 30,
-      top: this.historySelectionMode && this.activePage === 'history' ? 4 : 52, bottom: 28 })
+      top: this.historySelectionMode && this.activePage === 'history' ? 4 : 52,
+      // Let content scroll behind the capsule, but stop its last item 20vp above the capsule.
+      bottom: this.historySelectionMode ? 28 : BOTTOM_DOCK_TOP_INSET_VP + 20 })
   }
 
   @Builder
