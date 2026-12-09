@@ -82,7 +82,7 @@ img {
 .brand img {
   width: 36px;
   height: 36px;
-  border-radius: 8px;
+  object-fit: contain;
 }
 
 .site-nav,
@@ -297,7 +297,8 @@ h1 {
   display: grid;
   place-items: center;
   transform: translate(-50%, -50%);
-  border-radius: 8px;
+  border-radius: 24%;
+  overflow: hidden;
   background: #fff;
   box-shadow: var(--shadow);
 }
@@ -305,7 +306,7 @@ h1 {
 .app-badge img {
   width: 84px;
   height: 84px;
-  border-radius: 8px;
+  object-fit: contain;
 }
 
 .status-band {
