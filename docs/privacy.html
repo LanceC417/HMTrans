@@ -18,7 +18,7 @@
       <nav class="site-nav" aria-label="隐私页导航">
         <a href="./">首页</a>
         <a href="connection-help.html">连接帮助</a>
-        <a href="https://github.com/tppc-linksc/HMTrans">GitHub</a>
+        <a href="https://github.com/LanceC417/HMTrans">GitHub</a>
       </nav>
     </header>
 
@@ -33,7 +33,7 @@
       <section class="support-section">
         <h2>个人信息处理者</h2>
         <p>HM互传由陈少林开发并提供。本政策适用于 HM互传 macOS 端和 HarmonyOS 端在提供局域网文件传输服务过程中对信息的处理。</p>
-        <p>如对本政策、应用权限、本地数据删除或个人信息处理存在疑问、意见或投诉，可发送邮件至 <a href="mailto:tppclinksc@gmail.com">tppclinksc@gmail.com</a>，或通过 <a href="https://github.com/tppc-linksc/HMTrans/issues">GitHub Issues</a> 联系我们。</p>
+        <p>如对本政策、应用权限、本地数据删除或个人信息处理存在疑问、意见或投诉，可发送邮件至 <a href="mailto:tppclinksc@gmail.com">tppclinksc@gmail.com</a>，或通过 <a href="https://github.com/LanceC417/HMTrans/issues">GitHub Issues</a> 联系我们。</p>
       </section>
 
       <section class="support-section">
@@ -50,7 +50,7 @@
 
       <section class="support-section">
         <h2>信息保存在哪里</h2>
-        <p>传输任务、历史、配对关系、隐私确认和诊断事件保存在当前设备本地。未完成文件、断点分片和文件夹归档保存在应用私有持久目录，传输、SHA-256 校验和文件夹解压全部成功后，才发布到实际接收目录。HarmonyOS 平板通常使用 Download/HMTrans；支持目录选择的版本也可由用户授权其他目录。设备无法使用公共下载目录且用户未选择其他目录时，文件保存在应用私有接收目录；设置页会显示实际位置。投屏画面只在内存中采集、编码、传输、解码和显示，不写入文件历史、接收目录或数据库。</p>
+        <p>传输任务、历史、配对关系、隐私确认和诊断事件保存在当前设备本地。未完成文件、断点分片和文件夹暂存数据保存在应用私有持久目录，完成传输及 SHA-256 校验后才移至实际接收目录。旧协议使用归档时，还须先完成解包。HarmonyOS 平板通常使用 Download/HMTrans；支持目录选择的版本也可由用户授权其他目录。设备无法使用公共下载目录且用户未选择其他目录时，文件保存在应用私有接收目录；设置页会显示实际位置。投屏画面只在内存中采集、编码、传输、解码和显示，不写入文件历史、接收目录或数据库。</p>
         <p>用于区分安装实例的随机标识和已配对设备指纹保存在应用本地偏好或数据库中，不包含账号密码或设备硬件序列号。未完成任务的私有临时数据默认最多保留 7 天，也可以由用户在设置中立即清除；传输历史不会自动清除。</p>
       </section>
 
@@ -80,7 +80,7 @@
           <li><strong>接收目录读写：</strong>HarmonyOS 端在用户同意隐私政策后按设备能力申请公共下载目录授权，或由用户通过系统选择器授权指定目录。授权仅用于检查目录可写性，并将已完整校验的接收结果保存到该目录下的 HMTrans 文件夹；用户可在设置页查看和重新选择。公共目录不可用时，应用可使用私有接收目录，不影响发现和发送。</li>
           <li><strong>系统文件/文件夹选择器：</strong>只在用户点击选择时调用。应用只读取用户主动选中的文件或文件夹，并立即复制到应用私有持久目录供传输和断点恢复；不扫描其他文件。</li>
           <li><strong>后台数据传输：</strong>仅在存在活动传输且用户开启“后台传输保护”时启动系统长时任务和通知，任务结束后立即停止，空闲时不用于常驻保活。</li>
-          <li><strong>屏幕采集：</strong>只在用户从 MatePad 的已连接 Mac 设备卡片点击“投屏”后，由 HarmonyOS 显示系统授权界面。每次会话都必须由用户在 MatePad 上明确允许；配对不能静默录屏或代替系统确认。拒绝后不会启动采集和编码。系统停止录屏、锁屏限制、应用退出或用户停止时会结束会话。v0.3.0 不采集声音，也不接收 Mac 的键盘、鼠标或触控输入。</li>
+          <li><strong>屏幕采集：</strong>投屏开始前，HarmonyOS 会在 MatePad 显示系统授权界面。每次会话都必须由用户在 MatePad 上明确允许；配对不能静默录屏或代替系统确认。拒绝后不会启动采集和编码。系统停止录屏、锁屏限制、应用退出或用户停止时会结束会话。投屏不采集声音，也不接收 Mac 的键盘、鼠标或触控输入。</li>
           <li><strong>剪贴板：</strong>只在用户点击“复制诊断信息”时写入脱敏报告，不读取用户剪贴板。</li>
         </ul>
         <p>HM互传使用应用内自己的首次隐私确认流程，不托管或委托第三方隐私确认服务。同意前不会创建 UDP/TCP 服务或广播设备信息；系统权限始终由操作系统弹窗申请。</p>
@@ -103,7 +103,7 @@
         <p>如果处理范围发生实质变化，应用会更新隐私政策版本并再次请求确认。不同意更新后的政策时，局域网发现和传输服务不会启动。</p>
         <div class="support-actions">
           <a class="button primary" href="./">返回官网首页</a>
-          <a class="button secondary" href="https://github.com/tppc-linksc/HMTrans/issues">通过 GitHub 反馈</a>
+          <a class="button secondary" href="https://github.com/LanceC417/HMTrans/issues">通过 GitHub 反馈</a>
         </div>
       </section>
     </main>
@@ -116,7 +116,7 @@
       <nav aria-label="页脚导航">
         <a href="./">首页</a>
         <a href="mailto:tppclinksc@gmail.com">联系邮箱</a>
-        <a href="https://github.com/tppc-linksc/HMTrans">GitHub</a>
+        <a href="https://github.com/LanceC417/HMTrans">GitHub</a>
       </nav>
     </footer>
   </body>
