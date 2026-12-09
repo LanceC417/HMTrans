@@ -89,14 +89,19 @@ final class TransferStore: @unchecked Sendable {
     }
 
     func save(current: [TransferListItem], history: [TransferListItem]) {
+        // Defensive truncation before persisting: history is unbounded from peer input via fileName/historyTransfers pollution.
+        let truncatedHistory = history.count > 500 ? Array(history.prefix(500)) : history
+        let truncatedCurrent = current.count > 300 ? Array(current.prefix(300)) : current
         queue.async { [weak self] in
-            self?.saveLocked(current: current, history: history)
+            self?.saveLocked(current: truncatedCurrent, history: truncatedHistory)
         }
     }
 
     func saveImmediately(current: [TransferListItem], history: [TransferListItem]) {
+        let truncatedHistory = history.count > 500 ? Array(history.prefix(500)) : history
+        let truncatedCurrent = current.count > 300 ? Array(current.prefix(300)) : current
         queue.sync {
-            saveLocked(current: current, history: history)
+            saveLocked(current: truncatedCurrent, history: truncatedHistory)
         }
     }
 

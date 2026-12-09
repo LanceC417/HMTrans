@@ -341,8 +341,9 @@ napi_value StartCapture(napi_env env, napi_callback_info info)
         return nullptr;
     }
 
-    width = std::max(640, std::min(width, 3840));
-    height = std::max(360, std::min(height, 2160));
+    // 两轴使用相同边界，不能把竖屏档位的长边或窄边静默改成横屏范围。
+    width = std::max(360, std::min(width, 3840));
+    height = std::max(360, std::min(height, 3840));
     frameRate = std::max(15, std::min(frameRate, 60));
     bitrate = std::max(1024 * 1024, std::min(bitrate, 24 * 1024 * 1024));
 
@@ -460,7 +461,8 @@ napi_value StartCapture(napi_env env, napi_callback_info info)
     }
     // 本产品不采集麦克风或系统声音，显式关闭麦克风可避免产生无关权限请求。
     OH_AVScreenCapture_SetMicrophoneEnabled(gCapture, false);
-    // 允许系统在横竖屏切换后旋转编码画布，接收端再依据参数集更新窗口比例。
+    // 固定编码 Surface 尺寸由开始投屏时的屏幕方向决定。此设置只保持画面正向，
+    // 不会交换 Surface 宽高；不能单独启用动态画布换轴而不重配编码器。
     OH_AVScreenCapture_SetCanvasRotation(gCapture, true);
 
     OH_AVErrCode encoderStartResult = OH_VideoEncoder_Start(gEncoder);

@@ -12,7 +12,12 @@ func publishReceivedPayload(
         let destination = FileManager.default.fileExists(atPath: defaultDestination.path)
             ? uniqueDestinationURL(directory: outputDirectory, fileName: meta.fileName)
             : defaultDestination
-        try FileManager.default.moveItem(at: payloadURL, to: destination)
+        do {
+            try FileManager.default.moveItem(at: payloadURL, to: destination)
+        } catch {
+            try? FileManager.default.removeItem(at: payloadURL)
+            throw error
+        }
         return destination
     }
 
@@ -21,7 +26,33 @@ func publishReceivedPayload(
     let available = (fileSystem[.systemFreeSize] as? NSNumber)?.int64Value ?? 0
     let safetyMargin: Int64 = 64 * 1_024 * 1_024
     guard available >= archive.expandedSize + safetyMargin else {
+        try? FileManager.default.removeItem(at: payloadURL)
         throw HMTransError.system("文件夹解压空间不足")
+    }
+    let rawSource = meta.sourceName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let sanitizedSource: String
+    if rawSource.isEmpty {
+        sanitizedSource = "接收的文件夹"
+    } else {
+        guard !rawSource.contains("\u{0000}"), rawSource.utf8.count <= 255 else {
+            try? FileManager.default.removeItem(at: payloadURL)
+            throw HMTransError.protocolError("文件夹来源名非法")
+        }
+        guard !rawSource.contains("/"), !rawSource.contains("\\") else {
+            try? FileManager.default.removeItem(at: payloadURL)
+            throw HMTransError.protocolError("文件夹来源名非法")
+        }
+        guard rawSource != ".", rawSource != ".." else {
+            try? FileManager.default.removeItem(at: payloadURL)
+            throw HMTransError.protocolError("文件夹来源名非法")
+        }
+        for scalar in rawSource.unicodeScalars {
+            if scalar.value < 0x20 || scalar.value == 0x7F {
+                try? FileManager.default.removeItem(at: payloadURL)
+                throw HMTransError.protocolError("文件夹来源名非法")
+            }
+        }
+        sanitizedSource = rawSource
     }
     let unpackRoot = stagingRoot.appendingPathComponent("\(meta.transferId)-unpack", isDirectory: true)
     try? FileManager.default.removeItem(at: unpackRoot)
@@ -35,10 +66,9 @@ func publishReceivedPayload(
             at: unpackRoot,
             includingPropertiesForKeys: [.isDirectoryKey]
         ).filter { $0.lastPathComponent != "__MACOSX" }
-        let sourceName = meta.sourceName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let destination = uniqueDestinationURL(
             directory: outputDirectory,
-            fileName: sourceName.isEmpty ? "接收的文件夹" : sourceName
+            fileName: sanitizedSource
         )
         if visibleChildren.count == 1,
            (try? visibleChildren[0].resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
@@ -51,13 +81,25 @@ func publishReceivedPayload(
         return destination
     } catch {
         try? FileManager.default.removeItem(at: unpackRoot)
+        try? FileManager.default.removeItem(at: payloadURL)
         throw error
     }
 }
 
 func uniqueDestinationURL(directory: URL, fileName: String) -> URL {
-    let safeName = URL(fileURLWithPath: fileName).lastPathComponent
-    let base = directory.appendingPathComponent(safeName)
+    var raw = fileName
+    if raw.contains("\u{0000}") {
+        raw = raw.replacingOccurrences(of: "\u{0000}", with: "_")
+    }
+    raw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if raw.isEmpty { raw = "未命名文件" }
+    if raw.utf8.count > 255 {
+        raw = String(raw.prefix(255))
+        if raw.isEmpty { raw = "未命名文件" }
+    }
+    let safeName = URL(fileURLWithPath: raw).lastPathComponent
+    let finalName = safeName.isEmpty ? "未命名文件" : safeName
+    let base = directory.appendingPathComponent(finalName)
     if !FileManager.default.fileExists(atPath: base.path) { return base }
     let ext = base.pathExtension
     let stem = base.deletingPathExtension().lastPathComponent
@@ -67,6 +109,9 @@ func uniqueDestinationURL(directory: URL, fileName: String) -> URL {
         let candidate = directory.appendingPathComponent(name)
         if !FileManager.default.fileExists(atPath: candidate.path) { return candidate }
         index += 1
+        if index > 10000 {
+            return directory.appendingPathComponent("\(stem)-\(UUID().uuidString).\(ext)")
+        }
     }
 }
 

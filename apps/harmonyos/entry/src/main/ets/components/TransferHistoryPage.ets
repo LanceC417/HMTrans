@@ -1,3 +1,6 @@
+import { uiMaterial } from '@kit.ArkUI'
+import { deviceInfo } from '@kit.BasicServicesKit'
+
 import { TransferDirection, TransferListItem, TransferState } from '../models/TransferListItem'
 import { compareCurrentItems, compareHistoryItems, displayTransferDetail, fileKindLabel, fileKindOf,
   fileKindResource, progressPercent, transferDirectionArrow } from '../common/Formatters'
@@ -18,14 +21,13 @@ export struct TransferHistoryPage {
   @Param onRetryHistory: (item: TransferListItem) => void = (_item: TransferListItem) => {}
   @Param onClearPeer: (deviceKey: string, peerName: string) => void = (_deviceKey: string, _peerName: string) => {}
   @Param onClearAll: () => void = () => {}
-  // 手机端的多选删除：三层“清空”合并成“选中范围 + 一次删除”，选中态由页面持有，
-  // 因为底部操作栏必须画在 Dock 的位置上，只有 Index 能顶掉悬浮 Dock。
+  // 多选状态由 Index 持有；筛选范围在多选期间冻结。
   @Param selectionMode: boolean = false
   @Param selectedIds: Array<string> = []
   @Param onEnterSelection: (id: string) => void = (_id: string) => {}
   @Param onToggleSelection: (id: string) => void = (_id: string) => {}
   @Param onToggleGroupSelection: (ids: Array<string>) => void = (_ids: Array<string>) => {}
-  @Param onExitSelection: () => void = () => {}
+  private readonly groupChipSurface: SelectionChipSurface = new SelectionChipSurface()
 
   build() {
     Column({ space: 14 }) {
@@ -36,10 +38,12 @@ export struct TransferHistoryPage {
 
   @Builder
   private HistoryContent() {
-    if (this.compactLayout) {
-      this.CompactToolbar()
-    } else {
-      this.Toolbar()
+    if (!this.selectionMode) {
+      if (this.compactLayout) {
+        this.CompactToolbar()
+      } else {
+        this.Toolbar()
+      }
     }
     if (this.filteredGroupKeys().length === 0) {
       Column({ space: 10 }) {
@@ -96,12 +100,6 @@ export struct TransferHistoryPage {
       }
       .layoutWeight(1).height(42).padding(3)
       .backgroundColor($r('app.color.control_track')).borderRadius(12)
-      if (this.selectionMode) {
-        Text('取消').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
-          .height(36).padding({ left: 8, right: 2 }).textAlign(TextAlign.Center)
-          .onClick(() => this.onExitSelection())
-          .accessibilityText('退出多选')
-      }
     }.width('100%')
   }
 
@@ -179,11 +177,17 @@ export struct TransferHistoryPage {
         .textOverflow({ overflow: TextOverflow.Ellipsis })
       Text(`${this.itemsForGroup(deviceKey).length} 条`).fontSize(11).fontColor($r('app.color.text_secondary'))
       if (this.selectionMode && this.selectableIdsForGroup(deviceKey).length > 0) {
-        Text(this.isGroupFullySelected(deviceKey) ? '取消全选' : '全选')
-          .fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
-          .height(28).padding({ left: 8, right: 2 })
-          .onClick(() => this.onToggleGroupSelection(this.selectableIdsForGroup(deviceKey)))
-          .accessibilityText(`${this.isGroupFullySelected(deviceKey) ? '取消全选' : '全选'} ${this.groupName(deviceKey)} 的记录`)
+        Row() {
+          Text(this.isGroupFullySelected(deviceKey) ? '取消全选' : '全选')
+            .fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
+            .hitTestBehavior(HitTestMode.None).accessibilityLevel('no')
+        }
+        .height(40).padding({ left: 12, right: 12 }).borderRadius(20).clip(true)
+        .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+        .attributeModifier(this.groupChipSurface).focusable(true)
+        .onClick(() => this.onToggleGroupSelection(this.selectableIdsForGroup(deviceKey)))
+        .accessibilityRole(AccessibilityRoleType.BUTTON)
+        .accessibilityText(`${this.isGroupFullySelected(deviceKey) ? '取消全选' : '全选'} ${this.groupName(deviceKey)} 的记录`)
       }
     }.width('100%')
   }
@@ -453,7 +457,8 @@ export struct TransferHistoryPage {
       .fontWeight(this.historyFilter === value ? FontWeight.Bold : FontWeight.Medium)
       .fontColor(this.historyFilter === value ? '#FFFFFF' : $r('app.color.text_secondary'))
       .backgroundColor(this.historyFilter === value ? $r('app.color.accent') : Color.Transparent).borderRadius(9)
-      .onClick(() => this.onFilterChanged(value))
+      .enabled(!this.selectionMode)
+      .onClick(() => { if (!this.selectionMode) this.onFilterChanged(value) })
       .accessibilityDescription(`仅显示${label}的传输记录`)
   }
 
@@ -562,36 +567,70 @@ export struct TransferHistoryPage {
   }
 }
 
-/**
- * 多选期间顶掉悬浮 Dock 的底部操作栏。红色只在这里出现一次：用户已经明确表达了
- * 删除意图并选好了范围，此时强调才是有效的，而不是常驻在页面顶部。
- */
+/** Independent capsule surfaces, matching AuthyH rather than one floating material container. */
+class SelectionChipSurface implements AttributeModifier<RowAttribute> {
+  applyNormalAttribute(instance: RowAttribute): void {
+    if (deviceInfo.apiAvailable('26.0.0')) {
+      try {
+        if (uiMaterial.isImmersiveMaterialSupported()) {
+          instance.systemMaterial(new uiMaterial.ImmersiveMaterial({
+            style: uiMaterial.ImmersiveStyle.ULTRA_THIN,
+            interactive: true,
+            lightEffect: {},
+            applyShadow: false,
+          }))
+          return
+        }
+      } catch (_) {}
+    }
+    instance.backgroundColor($r('app.color.control_track'))
+  }
+}
+
 @ComponentV2
 export struct HistorySelectionBar {
   @Param selectedCount: number = 0
   @Param allSelected: boolean = false
+  @Param canSelect: boolean = false
   @Param onToggleSelectAll: () => void = () => {}
+  @Param onExit: () => void = () => {}
   @Param onDelete: () => void = () => {}
+  private readonly chipSurface: SelectionChipSurface = new SelectionChipSurface()
 
   build() {
-    Row({ space: 12 }) {
-      Text(this.allSelected ? '取消全选' : '全选')
-        .fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
-        .height(40).padding({ left: 4, right: 4 })
-        .onClick(this.onToggleSelectAll)
-      Text(this.selectedCount > 0 ? `已选 ${this.selectedCount} 项` : '请选择要删除的记录')
-        .fontSize(13).fontColor($r('app.color.text_secondary')).layoutWeight(1).textAlign(TextAlign.Center)
-        .maxLines(1)
-      Button('删除')
-        .height(40).padding({ left: 20, right: 20 }).fontSize(14).fontWeight(FontWeight.Medium)
-        .fontColor(this.selectedCount > 0 ? '#FFFFFF' : $r('app.color.text_secondary'))
-        .backgroundColor(this.selectedCount > 0 ? $r('app.color.danger') : $r('app.color.control_track'))
-        .borderRadius(20).enabled(this.selectedCount > 0).onClick(this.onDelete)
-        .accessibilityText(`删除选中的 ${this.selectedCount} 条记录`)
+    Row({ space: 8 }) {
+      this.IconChip($r('sys.symbol.xmark'), '退出多选', $r('app.color.text_primary'), true, this.onExit)
+      Text('已选 ' + this.selectedCount + ' 项')
+        .fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_primary'))
+        .layoutWeight(1).textAlign(TextAlign.Center)
+        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+      Row() {
+        Text(this.allSelected ? '取消全选' : '全选')
+          .fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_primary'))
+          .maxLines(1).hitTestBehavior(HitTestMode.None).accessibilityLevel('no')
+      }
+      .height(44).constraintSize({ minWidth: 54 }).padding({ left: 14, right: 14 })
+      .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center).borderRadius(22).clip(true)
+      .attributeModifier(this.chipSurface).enabled(this.canSelect).focusable(true)
+      .onClick(() => this.onToggleSelectAll())
+      .accessibilityRole(AccessibilityRoleType.BUTTON)
+      .accessibilityText(this.allSelected ? '取消全选' : '全选')
+      this.IconChip($r('sys.symbol.trash'), '删除选中的 ' + this.selectedCount + ' 条记录',
+        this.selectedCount > 0 ? $r('app.color.danger') : $r('app.color.text_secondary'),
+        this.selectedCount > 0, this.onDelete)
     }
-    .width('100%').height(64).padding({ left: 18, right: 18 })
-    .backgroundColor($r('app.color.surface_primary'))
-    .border({ width: { top: 1 }, color: $r('app.color.border_subtle') })
-    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+    .width('100%').height(52).alignItems(VerticalAlign.Center)
+  }
+
+  @Builder
+  private IconChip(symbol: Resource, label: string, tint: ResourceColor, available: boolean, action: () => void) {
+    Row() {
+      SymbolGlyph(symbol).fontSize(18).fontColor([tint])
+        .hitTestBehavior(HitTestMode.None).accessibilityLevel('no')
+    }
+    .width(44).height(44).justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+    .borderRadius(22).clip(true).attributeModifier(this.chipSurface)
+    .enabled(available).focusable(true).onClick(action)
+    .accessibilityRole(AccessibilityRoleType.BUTTON).accessibilityText(label)
   }
 }

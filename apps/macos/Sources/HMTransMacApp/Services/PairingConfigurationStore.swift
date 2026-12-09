@@ -86,6 +86,16 @@ enum PairingConfigurationStore {
         }
     }
 
+    static func verifiedFingerprint(for deviceID: String) -> String? {
+        storage.lock.withLock {
+            let configuration = loadLocked()
+            guard configuration.trustedDeviceIDs.contains(deviceID),
+                  configuration.securityVersions?[deviceID] == hmTransSecurityVersion,
+                  configuration.sharedSecrets?[deviceID]?.count == 64 else { return nil }
+            return configuration.trustedFingerprints[deviceID]
+        }
+    }
+
     static func matches(_ deviceID: String?, fingerprint: String?) -> Bool {
         guard let deviceID, !deviceID.isEmpty,
               let fingerprint, !fingerprint.isEmpty

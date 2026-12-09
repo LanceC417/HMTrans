@@ -7,6 +7,9 @@ import { logFlow } from '../common/TransferLog'
 
 const DATABASE_NAME: string = 'HMTrans.db'
 const SNAPSHOT_KEY: string = 'transfer_snapshot'
+const MAX_PAYLOAD_BYTES: number = 64 * 1024
+const MAX_DIAGNOSTIC_LIMIT: number = 50
+const MAX_HISTORY_ITEMS_ON_LOAD: number = 500
 
 export interface TransferSnapshotPayload {
   current: Array<TransferListItemOptions>
@@ -37,17 +40,41 @@ export class TransferStore {
     )
     const snapshot: TransferSnapshot = { current: [], history: [] }
     const corruptRecordIds: Array<string> = []
+    let recordCount: number = 0
+    let corruptCount: number = 0
     try {
       while (this.next(records)) {
+        recordCount += 1
         const recordId = this.stringValue(records, 'record_id')
         const bucket = this.stringValue(records, 'bucket')
         const payload = this.stringValue(records, 'payload')
+        if (payload.length > MAX_PAYLOAD_BYTES) {
+          corruptCount += 1
+          corruptRecordIds.push(recordId)
+          continue
+        }
+        if (snapshot.history.length >= MAX_HISTORY_ITEMS_ON_LOAD && bucket === 'history') {
+          corruptCount += 1
+          continue
+        }
         try {
-          const item = new TransferListItem(JSON.parse(payload) as TransferListItemOptions)
+          const parsed = JSON.parse(payload) as TransferListItemOptions
+          // 防御：快速拒绝明显非法记录，避免构造时异常被静默吞掉。
+          if (typeof parsed.fileSize === 'number' && (parsed.fileSize < 0 || parsed.fileSize > 1099511627776)) {
+            throw new Error('fileSize out of range')
+          }
+          if (typeof parsed.fileName === 'string' && parsed.fileName.length > 1024) {
+            throw new Error('fileName too long')
+          }
+          const item = new TransferListItem(parsed)
           if (bucket === 'current') snapshot.current.push(item)
-          if (bucket === 'history') snapshot.history.push(item)
+          else if (bucket === 'history') snapshot.history.push(item)
+          else {
+            corruptCount += 1
+            corruptRecordIds.push(recordId)
+          }
         } catch (_) {
-          // 单条记录损坏不能阻止其余任务恢复；保留原始行供诊断，不擅自删除用户历史。
+          corruptCount += 1
           corruptRecordIds.push(recordId)
         }
       }
@@ -57,6 +84,9 @@ export class TransferStore {
     for (let index = 0; index < corruptRecordIds.length; index += 1) {
       await this.recordDiagnostic('DB-TRANSFER-001',
         `传输记录无法解析：${corruptRecordIds[index]}`)
+    }
+    if (corruptCount > 0 && recordCount === corruptCount) {
+      await this.recordDiagnostic('DB-TRANSFER-002', `传输记录全部异常：${corruptCount} 条`)
     }
     if (snapshot.current.length > 0 || snapshot.history.length > 0) return snapshot
 
@@ -70,6 +100,7 @@ export class TransferStore {
       const valueColumn = this.columnIndex(result, 'value')
       if (valueColumn < 0) throw new Error('数据库缺少 app_state.value 列')
       const value = this.stringValue(result, valueColumn)
+      if (value.length > 1024 * 1024) throw new Error('legacy payload too large')
       const payload = JSON.parse(value) as TransferSnapshotPayload
       legacy = {
         current: payload.current.map((item: TransferListItemOptions) => new TransferListItem(item)),
@@ -156,8 +187,19 @@ export class TransferStore {
         const payloadColumn = this.columnIndex(result, 'payload')
         if (payloadColumn < 0) throw new Error('数据库缺少 devices.payload 列')
         const payload = this.stringValue(result, payloadColumn)
+        if (payload.length > MAX_PAYLOAD_BYTES) {
+          corruptCount += 1
+          continue
+        }
         try {
-          devices.push(JSON.parse(payload) as DeviceInfo)
+          const parsed = JSON.parse(payload) as DeviceInfo
+          if (typeof parsed.deviceId !== 'string' || parsed.deviceId.length === 0 || parsed.deviceId.length > 128) {
+            throw new Error('deviceId invalid')
+          }
+          if (typeof parsed.deviceName === 'string' && parsed.deviceName.length > 128) {
+            parsed.deviceName = parsed.deviceName.substring(0, 128)
+          }
+          devices.push(parsed)
         } catch (_) {
           corruptCount += 1
         }
@@ -206,9 +248,10 @@ export class TransferStore {
     if (!this.store) {
       return rows
     }
+    const clampedLimit = Math.min(MAX_DIAGNOSTIC_LIMIT, Math.max(1, limit))
     const result = await this.querySql(
       'SELECT code, message FROM diagnostic_events ORDER BY created_at DESC LIMIT ?',
-      [Math.max(1, limit)]
+      [clampedLimit]
     )
     try {
       while (this.next(result)) {

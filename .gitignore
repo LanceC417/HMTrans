@@ -48,3 +48,8 @@ work/
 *.key
 *.keystore
 *.jks
+
+# Local assistant metadata
+.memsearch/
+.qoder/
+.workbuddy/

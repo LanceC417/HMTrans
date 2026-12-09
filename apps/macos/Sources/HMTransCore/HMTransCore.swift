@@ -304,10 +304,16 @@ public final class PersistentFileReceiver: @unchecked Sendable {
     private var selfDeviceID: String = ""
     /// 收到对端 link_ping 时回调对端设备 ID。
     private var linkPingObserver: ((String) -> Void)?
+    private var linkWatchSecret: (@Sendable (String) -> String?)?
+    private var linkWatchPresence: (@Sendable (String, Bool) -> Void)?
+    private var linkWatchConnections: [String: NWConnection] = [:]
+    private var lastLinkWatchIssuedAt: [String: Int64] = [:]
     /// 按 file_meta 找出对端配对密钥，用于校验 tree-v2 的逐条目哈希尾帧。
     private var treeEntrySecretProvider: (@Sendable (FileMeta) -> String?)?
     /// 已交付内容索引：tree-dedup-v1 用它判断哪些条目可以跳过传输。
     private var treeCatalog: TreeContentCatalog = .shared
+    /// 配对请求频控：按 requesterDeviceId 限 5 次/分钟，防止六位码暴力尝试阻塞服务。
+    private var pairingAttempts: [String: [Date]] = [:]
 
     public init() {}
 
@@ -325,6 +331,14 @@ public final class PersistentFileReceiver: @unchecked Sendable {
         lock.lock()
         linkPingObserver = observer
         lock.unlock()
+    }
+
+    public func setLinkWatchAuthentication(_ provider: @escaping @Sendable (String) -> String?,
+                                           onPresence: @escaping @Sendable (String, Bool) -> Void) {
+        lock.withLock {
+            linkWatchSecret = provider
+            linkWatchPresence = onPresence
+        }
     }
 
     /// 上层用已配对设备的共享密钥校验 tree-v2 哈希尾帧；未提供时跳过尾帧签名校验（与 file_meta 未签名时的信任级别一致）。
@@ -403,8 +417,11 @@ public final class PersistentFileReceiver: @unchecked Sendable {
         let current = listener
         let accepted = Array(acceptedConnections.values)
         let active = Array(activeTransfers.values)
+        let watchPeers = Array(linkWatchConnections.keys)
+        let presence = linkWatchPresence
         listener = nil
         acceptedConnections.removeAll()
+        linkWatchConnections.removeAll()
         activeTransfers.removeAll()
         openConnectionCount = 0
         running = false
@@ -413,12 +430,13 @@ public final class PersistentFileReceiver: @unchecked Sendable {
         current?.cancel()
         accepted.forEach { $0.cancel() }
         active.forEach { $0.cancel() }
+        watchPeers.forEach { presence?($0, false) }
     }
 
     public var isIdle: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return openConnectionCount == 0 && activeTransfers.isEmpty
+        return openConnectionCount == linkWatchConnections.count && activeTransfers.isEmpty
     }
 
     /// 暂停接收只关闭数据连接；私有分片会保留，恢复后发送端可协商已保存偏移量。
@@ -449,6 +467,52 @@ public final class PersistentFileReceiver: @unchecked Sendable {
         }
     }
 
+    private func handleLinkWatch(firstLine: String, blocking: BlockingNetworkConnection,
+                                 connection: NWConnection) throws {
+        var frame = try JSONDecoder().decode(LinkWatchFrame.self, from: Data(firstLine.utf8))
+        let (localID, getSecret, presence) = lock.withLock { (selfDeviceID, linkWatchSecret, linkWatchPresence) }
+        let peerID = frame.requesterDeviceId
+        guard frame.type == "link_watch", frame.targetDeviceId == localID, !localID.isEmpty,
+              let getSecret, let secret = getSecret(peerID), frame.isAuthentic(using: secret) else { return }
+        let registration: (Bool, NWConnection?) = lock.withLock {
+            let currentTime = Int64(Date().timeIntervalSince1970 * 1_000)
+            lastLinkWatchIssuedAt = lastLinkWatchIssuedAt.filter { currentTime - $0.value <= 15_000 }
+            guard running, acceptedConnections[ObjectIdentifier(connection)] != nil,
+                  frame.issuedAt > (lastLinkWatchIssuedAt[peerID] ?? -1),
+                  linkWatchConnections.count < 8 || linkWatchConnections[peerID] != nil else { return (false, nil) }
+            lastLinkWatchIssuedAt[peerID] = frame.issuedAt
+            return (true, linkWatchConnections.updateValue(connection, forKey: peerID))
+        }
+        guard registration.0 else { return }
+        registration.1?.cancel()
+        defer {
+            let wasCurrent = lock.withLock {
+                guard linkWatchConnections[peerID] === connection else { return false }
+                linkWatchConnections.removeValue(forKey: peerID)
+                return true
+            }
+            if wasCurrent { presence?(peerID, false) }
+        }
+        var lastIssuedAt: Int64 = -1
+        while frame.type == "link_watch", frame.targetDeviceId == localID, frame.requesterDeviceId == peerID,
+              frame.issuedAt > lastIssuedAt, getSecret(peerID) == secret, frame.isAuthentic(using: secret) {
+            let accepted = lock.withLock {
+                guard linkWatchConnections[peerID] === connection,
+                      frame.issuedAt >= (lastLinkWatchIssuedAt[peerID] ?? -1) else { return false }
+                lastLinkWatchIssuedAt[peerID] = frame.issuedAt
+                return true
+            }
+            if !accepted { break }
+            lastIssuedAt = frame.issuedAt
+            let ack = try LinkWatchFrame(type: "link_watch_ack", requesterDeviceId: peerID, targetDeviceId: localID,
+                     requestId: frame.requestId, issuedAt: frame.issuedAt, sharedSecret: secret)
+            try sendJSONLine(ack, connection: blocking)
+            presence?(peerID, true)
+            let next = try blocking.readLine(maxBytes: 4096, totalTimeout: 5)
+            frame = try JSONDecoder().decode(LinkWatchFrame.self, from: Data(next.utf8))
+        }
+    }
+
     private func handle(
         connection: NWConnection,
         outputDirectory: String,
@@ -462,8 +526,9 @@ public final class PersistentFileReceiver: @unchecked Sendable {
             var currentTransferID: String?
             defer {
                 self.lock.lock()
-                self.acceptedConnections.removeValue(forKey: ObjectIdentifier(connection))
-                self.openConnectionCount = max(0, self.openConnectionCount - 1)
+                if self.acceptedConnections.removeValue(forKey: ObjectIdentifier(connection)) != nil {
+                    self.openConnectionCount = max(0, self.openConnectionCount - 1)
+                }
                 self.lock.unlock()
             }
             do {
@@ -476,6 +541,10 @@ public final class PersistentFileReceiver: @unchecked Sendable {
                     IncomingEnvelope.self,
                     from: Data(firstLine.utf8)
                 )
+                if envelope.type == "link_watch" {
+                    try? self.handleLinkWatch(firstLine: firstLine, blocking: blocking, connection: connection)
+                    return
+                }
                 if envelope.type == "link_ping" {
                     // 保活探测不携带任何业务数据，必须立即回执并释放连接，
                     // 不能进入文件接收状态机，也不能占用接收连接配额。
@@ -507,18 +576,56 @@ public final class PersistentFileReceiver: @unchecked Sendable {
                 }
                 if envelope.type == "pairing_request" {
                     let request = try JSONDecoder().decode(PairingRequest.self, from: Data(firstLine.utf8))
-                    let compatible = request.app == "HMTrans"
+                    let compatibleBase = request.app == "HMTrans"
                         && request.version == hmTransProtocolVersion
                         && !request.requesterDeviceId.isEmpty
                         && !request.requesterFingerprint.isEmpty
                         && !request.targetDeviceId.isEmpty
                         && !request.targetFingerprint.isEmpty
                         && request.securityVersion == hmTransSecurityVersion
-                    guard compatible, let authorization = onPairingRequest?(request) else {
+                    let compatible = compatibleBase
+                        && request.requestId.count >= 1 && request.requestId.count <= 128
+                        && !request.requestId.contains("\u{0000}")
+                    self.lock.lock()
+                    let boundSelfId = self.selfDeviceID
+                    self.lock.unlock()
+                    let targetBound = boundSelfId.isEmpty || request.targetDeviceId == boundSelfId
+                    let bindingCompatible = compatible && targetBound
+                    var rateLimited = false
+                    if bindingCompatible {
+                        self.lock.lock()
+                        var attempts = self.pairingAttempts[request.requesterDeviceId] ?? []
+                        let now = Date()
+                        attempts = attempts.filter { now.timeIntervalSince($0) < 60 }
+                        if attempts.count >= 5 {
+                            rateLimited = true
+                        } else {
+                            attempts.append(now)
+                            self.pairingAttempts[request.requesterDeviceId] = attempts
+                            if self.pairingAttempts.count > 1024 {
+                                if let oldestKey = self.pairingAttempts.min(by: { ($0.value.last ?? .distantPast) < ($1.value.last ?? .distantPast) })?.key {
+                                    self.pairingAttempts.removeValue(forKey: oldestKey)
+                                }
+                            }
+                        }
+                        let cutoff = now.addingTimeInterval(-60)
+                        self.pairingAttempts = self.pairingAttempts.mapValues { $0.filter { $0 > cutoff } }
+                            .filter { !$0.value.isEmpty }
+                        self.lock.unlock()
+                    }
+                    if rateLimited {
                         try sendJSONLine(PairingChallenge(
                             accepted: false,
                             requestId: request.requestId,
-                            reason: compatible ? "pairing_code_expired" : "protocol_incompatible"
+                            reason: "rate_limited"
+                        ), connection: blocking)
+                        return
+                    }
+                    guard bindingCompatible, let authorization = onPairingRequest?(request) else {
+                        try sendJSONLine(PairingChallenge(
+                            accepted: false,
+                            requestId: request.requestId,
+                            reason: bindingCompatible ? "pairing_code_expired" : "protocol_incompatible"
                         ), connection: blocking)
                         return
                     }
@@ -994,10 +1101,72 @@ private func receiveFromConnection(
 ) throws -> ReceivedFile? {
     let meta = try JSONDecoder().decode(FileMeta.self, from: Data(firstLine.utf8))
     coreLog.info("RECV-META \(meta.transferId, privacy: .public) type=\(meta.payloadKind ?? "file", privacy: .public) size=\(meta.fileSize)")
-    guard meta.type == "file_meta", meta.app == "HMTrans", meta.version == hmTransProtocolVersion,
-          !meta.transferId.isEmpty, meta.fileSize >= 0, meta.chunkSize > 0,
-          meta.totalChunks >= 0, meta.sha256.count == 64 else {
+    guard meta.type == "file_meta", meta.app == "HMTrans", meta.version == hmTransProtocolVersion else {
         throw HMTransError.protocolError("不支持的元数据消息")
+    }
+    guard isValidHMTransTransferId(meta.transferId) else {
+        throw HMTransError.protocolError("元数据 transferId 非法")
+    }
+    guard isValidHMTransFileName(meta.fileName) else {
+        throw HMTransError.protocolError("元数据 fileName 非法")
+    }
+    guard isValidHMTransSHA256(meta.sha256) else {
+        throw HMTransError.protocolError("元数据 sha256 非法")
+    }
+    guard meta.fileSize >= 0, meta.fileSize <= maxTreeTotalBytes else {
+        throw HMTransError.protocolError("元数据 fileSize 超限")
+    }
+    guard meta.chunkSize >= 1, meta.chunkSize <= 16 * 1_024 * 1_024 else {
+        throw HMTransError.protocolError("元数据 chunkSize 超限")
+    }
+    guard meta.totalChunks >= 0, meta.totalChunks <= 10_000_000 else {
+        throw HMTransError.protocolError("元数据 totalChunks 超限")
+    }
+    let expectedChunks: Int = meta.fileSize == 0 ? 0 : Int((meta.fileSize + Int64(meta.chunkSize) - 1) / Int64(meta.chunkSize))
+    guard meta.totalChunks == expectedChunks else {
+        throw HMTransError.protocolError("元数据 totalChunks 与 fileSize/chunkSize 不一致")
+    }
+    if let manifestSize = meta.manifestSize {
+        guard manifestSize >= 0, manifestSize <= 32 * 1_024 * 1_024 else {
+            throw HMTransError.protocolError("元数据 manifestSize 超限")
+        }
+    }
+    if let entryCount = meta.entryCount {
+        guard entryCount >= 0, entryCount <= maxTreeEntryCount else {
+            throw HMTransError.protocolError("元数据 entryCount 超限")
+        }
+    }
+    if let treeVersion = meta.treeVersion {
+        guard treeVersion == 1 || treeVersion == 2 else {
+            throw HMTransError.protocolError("元数据 treeVersion 非法")
+        }
+    }
+    if meta.payloadKind == "tree" {
+        guard let manifestSize = meta.manifestSize, manifestSize > 0 else {
+            throw HMTransError.protocolError("目录树元数据缺少 manifestSize")
+        }
+        guard let entryCount = meta.entryCount else {
+            throw HMTransError.protocolError("目录树元数据缺少 entryCount")
+        }
+        _ = entryCount
+    } else {
+        if meta.manifestSize != nil || meta.entryCount != nil || meta.treeVersion != nil {
+            throw HMTransError.protocolError("非目录树元数据不应携带目录树字段")
+        }
+    }
+    if meta.authenticationVersion != nil || meta.authenticationId != nil || meta.issuedAt != nil || meta.signature != nil {
+        guard meta.authenticationVersion == hmTransSecurityVersion,
+              let authId = meta.authenticationId, !authId.isEmpty, authId.count <= 128,
+              let issuedAt = meta.issuedAt,
+              let sig = meta.signature, sig.count == 64, isValidHMTransSHA256(sig) else {
+            throw HMTransError.protocolError("元数据认证字段非法")
+        }
+        _ = issuedAt
+    }
+    if let secret = treeEntrySecret, meta.authenticationVersion != nil {
+        guard verifyFileMetaAuthentication(meta, sharedSecret: secret) else {
+            throw HMTransError.protocolError("文件元数据认证失败")
+        }
     }
 
     let accepted = shouldAccept(meta)
@@ -1277,4 +1446,37 @@ func streamFile(
         sent += Int64(data.count)
         onProgress?(sent, fileSize)
     }
+}
+
+// MARK: - 防御性校验辅助
+
+func isValidHMTransTransferId(_ value: String) -> Bool {
+    guard !value.isEmpty, value.count <= 128 else { return false }
+    guard value.utf8.count <= 128 else { return false }
+    for scalar in value.unicodeScalars {
+        if scalar.value < 0x20 || scalar.value == 0x7F { return false }
+    }
+    let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
+    return value.unicodeScalars.allSatisfy { allowed.contains($0) }
+}
+
+func isValidHMTransFileName(_ value: String) -> Bool {
+    guard !value.isEmpty, value.count <= 255 else { return false }
+    guard !value.contains("\u{0000}") else { return false }
+    if value.contains("/") || value.contains("\\") { return false }
+    if value == "." || value == ".." { return false }
+    for scalar in value.unicodeScalars {
+        if scalar.value < 0x20 || scalar.value == 0x7F { return false }
+    }
+    return true
+}
+
+func isValidHMTransSHA256(_ value: String) -> Bool {
+    guard value.count == 64 else { return false }
+    for char in value.unicodeScalars {
+        let v = char.value
+        let isHex = (v >= 48 && v <= 57) || (v >= 65 && v <= 70) || (v >= 97 && v <= 102)
+        if !isHex { return false }
+    }
+    return true
 }

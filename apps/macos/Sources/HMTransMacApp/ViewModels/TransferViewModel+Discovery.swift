@@ -56,6 +56,9 @@ extension TransferViewModel {
                         return
                     }
                     self.mergeDiscoveredDevice(device)
+                    if device.transferCapabilities?.contains(hmTransLinkWatchCapability) == true {
+                        self.ensureLinkWatch(device)
+                    }
                     if TrustedDevicesStore.matches(device.deviceId, fingerprint: device.identityFingerprint)
                         && self.isBidirectionallyConnected(device) {
                         self.autoSelectDevice(device)
@@ -77,6 +80,12 @@ extension TransferViewModel {
     func stopDiscovery() {
         cancelReconnectTasks()
         stopLinkKeepalive()
+        linkWatches.values.forEach { $0.cancel() }
+        linkWatches.removeAll()
+        linkWatchTokens.removeAll()
+        linkWatchAddresses.removeAll()
+        linkWatchNegotiated.removeAll()
+        linkWatchIncomingAt.removeAll()
         discoveryGeneration &+= 1
         discovery?.stop()
         discovery = nil
@@ -301,7 +310,7 @@ extension TransferViewModel {
         // TTL 到期时没有 markLinkFailed 事件，状态文案也要跟着收敛，
         // 否则顶部会一直写着「已连接：…」而卡片已经回到离线分组。
         if !previous.subtracting(aliveIDs).isEmpty, status.hasPrefix("已连接") {
-            status = "连接已断开，正在自动重连"
+            status = "设备已离线，等待重新上线"
         }
         // 整体赋值可以稳定触发 Observation，让设备卡片在已连接/离线分组之间移动。
         nearbyDevices = nearbyDevices
@@ -373,6 +382,62 @@ extension TransferViewModel {
         return true
     }
 
+    func hasVerifiedPeerPresence(_ id: String) -> Bool {
+        let age = linkWatchIncomingAt[id].map { Date().timeIntervalSince($0) } ?? .infinity
+        return age < 5 || isLinkAlive(id)
+    }
+
+    func usesLinkWatch(_ id: String) -> Bool {
+        linkWatchNegotiated.contains(id) || persistedDevices.contains {
+            $0.id == id && $0.linkWatchVerified == true
+        } || nearbyDevices.contains {
+            $0.deviceId == id && $0.transferCapabilities?.contains(hmTransLinkWatchCapability) == true
+        }
+    }
+
+    private func ensureLinkWatch(_ peer: DeviceInfo) {
+        let id = peer.deviceId
+        let address = "\(peer.ip):\(peer.port)"
+        guard TrustedDevicesStore.matches(id, fingerprint: peer.identityFingerprint),
+              let secret = TrustedDevicesStore.sharedSecret(for: id) else { return }
+        if linkWatches[id] != nil, linkWatchAddresses[id] == address { return }
+        linkWatches[id]?.cancel()
+        let token = UUID()
+        guard let watch = LinkWatchClient(host: peer.ip, port: peer.port, requester: deviceId, target: id,
+                                         secret: secret, onState: { [weak self] alive in
+            Task { @MainActor [weak self] in
+                guard let self, self.linkWatchTokens[id] == token else { return }
+                if alive {
+                    guard TrustedDevicesStore.matches(id, fingerprint: peer.identityFingerprint) else { return }
+                    let firstVerifiedAck = self.linkWatchNegotiated.insert(id).inserted
+                    let current = self.nearbyDevices.first(where: {
+                        $0.deviceId == id && $0.identityFingerprint == peer.identityFingerprint
+                    }) ?? peer
+                    if firstVerifiedAck { self.persist(device: current) }
+                    if !self.nearbyDevices.contains(where: { $0.deviceId == id }) {
+                        self.nearbyDevices.append(current)
+                    }
+                    self.markLinkAlive(current)
+                } else {
+                    self.linkWatches.removeValue(forKey: id)
+                    self.linkWatchTokens.removeValue(forKey: id)
+                    self.linkWatchAddresses.removeValue(forKey: id)
+                    if self.isLinkAlive(id) {
+                        self.linkAliveAt.removeValue(forKey: id)
+                        self.confirmedDeviceLastSeenAt.removeValue(forKey: id)
+                        self.connectedDeviceIDs.remove(id)
+                        self.nearbyDevices = self.nearbyDevices
+                        if self.status.hasPrefix("已连接") { self.status = "\(peer.deviceName) 已离线" }
+                    }
+                }
+            }
+        }) else { return }
+        linkWatches[id] = watch
+        linkWatchAddresses[id] = address
+        linkWatchTokens[id] = token
+        watch.start()
+    }
+
     private func runLinkProbes(force: Bool = false) {
         let now = Date()
         let previousRunAt = lastLinkProbeRunAt
@@ -394,7 +459,17 @@ extension TransferViewModel {
         // 接收服务重启中不阻断探测：发送侧的「已连接」不应因接收服务恢复慢被一起拖成离线。
         // （状态由 linkDiagnosticSummary 里的 timer/lastRun 体现，避免每 5 秒刷一条日志。）
         updateLinkKeepaliveActivity()
+        for id in Array(linkWatches.keys) where !TrustedDevicesStore.contains(id) {
+            linkWatches.removeValue(forKey: id)?.cancel()
+            linkWatchTokens.removeValue(forKey: id)
+            linkWatchAddresses.removeValue(forKey: id)
+            linkWatchNegotiated.remove(id)
+        }
         for device in persistedDevices where TrustedDevicesStore.contains(device.id) {
+            if usesLinkWatch(device.id) {
+                if let peer = watchTarget(for: device) { ensureLinkWatch(peer) }
+                continue
+            }
             if linkProbeInFlight.contains(device.id) {
                 let startedAt = linkProbeStartedAt[device.id]
                 let age = startedAt.map { now.timeIntervalSince($0) } ?? 0
@@ -435,7 +510,7 @@ extension TransferViewModel {
                     guard let self else { return }
                     self.linkProbeInFlight.remove(deviceID)
                     self.linkProbeStartedAt.removeValue(forKey: deviceID)
-                    guard self.discoveryGeneration == generation else { return }
+                    guard self.discoveryGeneration == generation, !self.usesLinkWatch(deviceID) else { return }
                     guard let target = reachableDevice ?? targets.first else { return }
                     if let reachableDevice {
                         self.markLinkAlive(reachableDevice)
@@ -446,6 +521,27 @@ extension TransferViewModel {
             }
         }
         publishLinkStateIfNeeded()
+    }
+
+    func reconnectWatchedDevice(_ device: PersistedDevice) {
+        if let peer = watchTarget(for: device) {
+            linkWatchTokens.removeValue(forKey: device.id)
+            linkWatches.removeValue(forKey: device.id)?.cancel()
+            linkWatchAddresses.removeValue(forKey: device.id)
+            ensureLinkWatch(peer)
+        }
+    }
+
+    private func watchTarget(for device: PersistedDevice) -> DeviceInfo? {
+        if let live = nearbyDevices.first(where: {
+            $0.deviceId == device.id && TrustedDevicesStore.matches($0.deviceId, fingerprint: $0.identityFingerprint)
+        }) { return live }
+        guard device.linkWatchVerified == true,
+              let target = linkProbeTargets(for: device).first,
+              let fingerprint = PairingConfigurationStore.verifiedFingerprint(for: device.id) else { return nil }
+        return DeviceInfo(deviceName: target.deviceName, platform: target.platform, ip: target.ip, port: target.port,
+                          deviceId: target.deviceId, systemVersion: target.systemVersion,
+                          identityFingerprint: fingerprint, transferCapabilities: [hmTransLinkWatchCapability])
     }
 
     /// 保活探测候选地址：当前发现地址优先，其后是本机记录的历史地址。
@@ -517,7 +613,9 @@ extension TransferViewModel {
             port: device.port,
             isPaired: TrustedDevicesStore.contains(device.deviceId),
             lastSeenAt: Date(),
-            addressHistory: Self.mergedAddressHistory(previous?.addressHistory, current: device.ip)
+            addressHistory: Self.mergedAddressHistory(previous?.addressHistory, current: device.ip),
+            linkWatchVerified: TrustedDevicesStore.contains(device.deviceId)
+                && (linkWatchNegotiated.contains(device.deviceId) || previous?.linkWatchVerified == true)
         )
         // 只按设备 ID 去重。IP 会被 DHCP 重新分配，按地址合并会让另一台设备顶替已配对设备。
         persistedDevices.removeAll { $0.id == saved.id }

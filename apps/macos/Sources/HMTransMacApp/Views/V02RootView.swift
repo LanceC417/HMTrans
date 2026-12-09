@@ -110,6 +110,7 @@ private struct PageHeader<Trailing: View>: View {
 
 private struct MacConnectionPage: View {
     let model: TransferViewModel
+    @Environment(\.colorScheme) private var colorScheme
     @StateObject private var wifiNameProvider = WiFiNameProvider()
 
     private var displayedDevices: [DeviceInfo] {
@@ -258,34 +259,52 @@ private struct MacConnectionPage: View {
         .glassCard(radius: 17)
     }
 
-    private enum DeviceVisualState { case alive, new }
+    private enum DeviceVisualState { case alive, new, reachable, offline }
+
+    // Exact light/dark device-state palette shared with HarmonyOS's connection page.
+    private func devicePalette(_ state: DeviceVisualState) -> (text: Color, surface: Color, border: Color) {
+        let dark = colorScheme == .dark
+        func rgb(_ value: UInt32) -> Color {
+            Color(red: Double((value >> 16) & 0xff) / 255,
+                  green: Double((value >> 8) & 0xff) / 255,
+                  blue: Double(value & 0xff) / 255)
+        }
+        switch state {
+        case .alive: return (rgb(dark ? 0x54c982 : 0x18864b), rgb(dark ? 0x193126 : 0xeffaf3), rgb(dark ? 0x2f6947 : 0xb9e7c9))
+        case .new: return (rgb(dark ? 0x62a8f0 : 0x287bcc), rgb(dark ? 0x24384d : 0xeef6fd), rgb(dark ? 0x62a8f0 : 0x287bcc))
+        case .reachable: return (rgb(dark ? 0xf1c46a : 0x966100), rgb(dark ? 0x3b3020 : 0xfff5e0), rgb(dark ? 0x705732 : 0xe6c989))
+        case .offline: return (rgb(dark ? 0xa3a3a3 : 0x656565), rgb(dark ? 0x272727 : 0xf2f2f2), rgb(dark ? 0x474747 : 0xd5d5d5))
+        }
+    }
 
     private func deviceCard(_ device: DeviceInfo, state: DeviceVisualState) -> some View {
-        Button {
+        let palette = devicePalette(state)
+        let isSelected = state == .alive && model.selectedTargetDeviceIDs.contains(device.deviceId)
+        return Button {
             if state == .alive { model.toggleTransferTarget(device) } else { model.selectDevice(device) }
         } label: {
             HStack(spacing: 11) {
-                Image(systemName: device.platform == "macOS" ? "laptopcomputer" : "ipad").font(.system(size: 22)).foregroundStyle(state == .alive ? .green : MacAppTheme.accent).frame(width: 44, height: 40).background(state == .alive ? Color.green.opacity(0.10) : MacAppTheme.softSurface, in: RoundedRectangle(cornerRadius: 11))
+                Image(systemName: device.platform == "macOS" ? "laptopcomputer" : "ipad").font(.system(size: 22)).foregroundStyle(palette.text).frame(width: 44, height: 40).background(palette.text.opacity(0.10), in: RoundedRectangle(cornerRadius: 11))
                 VStack(alignment: .leading, spacing: 5) {
                     Text(device.deviceName).font(.system(size: 13, weight: .bold))
                     Text(deviceSystemDescription(platform: device.platform, version: device.systemVersion))
                         .font(.system(size: 9)).foregroundStyle(.secondary)
                     // 与鸿蒙端保持一致：已连接时同时显示实际地址，便于排查换网后的连通问题。
-                    Text(state == .alive ? "已连接 · \(device.ip)" : "新设备 · 点击输入配对码")
+                    Text(state == .alive ? "已连接 · \(device.ip)" : "新设备 · 未配对")
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(state == .alive ? .green : .secondary)
+                        .foregroundStyle(palette.text)
                 }
                 Spacer()
                 if state == .alive {
-                    Image(systemName: model.selectedTargetDeviceIDs.contains(device.deviceId) ? "checkmark.circle.fill" : "circle")
-                        .foregroundStyle(model.selectedTargetDeviceIDs.contains(device.deviceId) ? MacAppTheme.accent : .green)
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(palette.text)
                 }
             }
             .padding(14).frame(minHeight: 96)
-            .background(state == .alive ? Color.green.opacity(0.08) : MacAppTheme.elevatedSurface, in: RoundedRectangle(cornerRadius: 15))
+            .background(palette.surface, in: RoundedRectangle(cornerRadius: 15))
             .overlay(RoundedRectangle(cornerRadius: 15).stroke(
-                model.selectedTargetDeviceIDs.contains(device.deviceId) ? MacAppTheme.accent : (state == .alive ? Color.green.opacity(0.34) : MacAppTheme.subtleBorder),
-                lineWidth: model.selectedTargetDeviceIDs.contains(device.deviceId) ? 1.5 : 1
+                isSelected ? palette.text : palette.border,
+                lineWidth: isSelected ? 1.5 : 1
             ))
         }
         .buttonStyle(.plain)
@@ -303,21 +322,18 @@ private struct MacConnectionPage: View {
     }
 
     private func persistedDeviceCard(_ device: PersistedDevice) -> some View {
-        Button { model.reconnectPersistedDevice(device) } label: { HStack(spacing: 11) {
-            Image(systemName: device.platform == "macOS" ? "laptopcomputer" : "ipad").font(.system(size: 22)).foregroundStyle(MacAppTheme.accent).frame(width: 44, height: 40).background(MacAppTheme.blueSurface, in: RoundedRectangle(cornerRadius: 11))
-            VStack(alignment: .leading, spacing: 5) {
-                Text(device.name).font(.system(size: 13, weight: .bold))
-                Text(deviceSystemDescription(platform: device.platform, version: device.systemVersion))
-                    .font(.system(size: 9)).foregroundStyle(.secondary)
-                Text(model.reconnectingDeviceIDs.contains(device.id) ? "正在重新连接…" : "已配对 · 点击重新连接")
-                    .font(.system(size: 10, weight: .semibold)).foregroundStyle(MacAppTheme.accent)
+        let reachable = model.hasVerifiedPeerPresence(device.id)
+        let connecting = reachable && model.reconnectingDeviceIDs.contains(device.id)
+        return Group {
+            if reachable {
+                Button { model.reconnectPersistedDevice(device) } label: {
+                    persistedDeviceCardContent(device, reachable: true)
+                }.buttonStyle(.plain).disabled(connecting)
+                    .accessibilityHint(connecting ? "" : "重新连接")
+            } else {
+                persistedDeviceCardContent(device, reachable: false)
             }
-            Spacer()
         }
-        .padding(14).frame(minHeight: 96)
-        .background(MacAppTheme.blueSurface, in: RoundedRectangle(cornerRadius: 15))
-        .overlay(RoundedRectangle(cornerRadius: 15).stroke(MacAppTheme.accent.opacity(0.26), lineWidth: 1)) }
-        .buttonStyle(.plain)
         .contextMenu {
             Button("移除配对设备", role: .destructive) {
                 if confirmForgetDevice(named: device.name) {
@@ -325,8 +341,36 @@ private struct MacConnectionPage: View {
                 }
             }
         }
-        .accessibilityLabel("\(device.name)，已配对但未连接")
-        .accessibilityHint("重新连接此设备")
+        .accessibilityLabel("\(device.name)，\(reachable ? (connecting ? "正在重新连接" : "对方已在线，待连接") : "已离线，已配对")")
+    }
+
+    private func persistedDeviceCardContent(_ device: PersistedDevice, reachable: Bool) -> some View {
+        let palette = devicePalette(reachable ? .reachable : .offline)
+        let tone = palette.text
+        return HStack(spacing: 11) {
+            Image(systemName: device.platform == "macOS" ? "laptopcomputer" : "ipad")
+                .font(.system(size: 22)).foregroundStyle(tone)
+                .frame(width: 44, height: 40).background(tone.opacity(0.16), in: RoundedRectangle(cornerRadius: 11))
+            VStack(alignment: .leading, spacing: 5) {
+                Text(device.name).font(.system(size: 13, weight: .bold))
+                Text(deviceSystemDescription(platform: device.platform, version: device.systemVersion))
+                    .font(.system(size: 9)).foregroundStyle(.secondary)
+                Text(reachable ? (model.reconnectingDeviceIDs.contains(device.id) ? "正在重新连接…" : "对方已在线 · 待连接")
+                     : "已离线 · 已配对")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(tone)
+            }
+            Spacer()
+            if reachable && !model.reconnectingDeviceIDs.contains(device.id) {
+                Text("重新连接")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(tone)
+                    .accessibilityHidden(true) // 卡片按钮的无障碍提示已包含此操作。
+            }
+        }
+        .padding(14).frame(minHeight: 96)
+        .background(palette.surface, in: RoundedRectangle(cornerRadius: 15))
+        .overlay(RoundedRectangle(cornerRadius: 15).stroke(palette.border, lineWidth: 1))
     }
 }
 
@@ -705,6 +749,7 @@ private struct MacSettingsPage: View {
     let model: TransferViewModel
     @State private var confirmingClearStaging = false
     @State private var editingPorts = false
+    @State private var showingNetworkDiagnosis = false
     @State private var draftUDPPort = ""
     @State private var draftTCPPort = ""
     @State private var draftCastPort = ""
@@ -748,6 +793,11 @@ private struct MacSettingsPage: View {
                 }
                 settingsRow("临时传输空间", detail: "应用私有 Staging · 未完成任务默认保留 7 天") { Button("清除", role: .destructive) { confirmingClearStaging = true } }
                 settingsNavigationRow(
+                    "局域网体检",
+                    detail: "检查 Wi-Fi 频段、信号和设备发现状态",
+                    action: { showingNetworkDiagnosis = true }
+                )
+                settingsNavigationRow(
                     "网络服务",
                     detail: "发现 UDP \(model.localDiscoveryPort) · 传输 TCP \(model.localTCPPort) · 投屏 TCP \(model.localScreenCastPort)",
                     action: openPortEditor
@@ -775,6 +825,9 @@ private struct MacSettingsPage: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text("未完成任务的临时分片会被删除，已完成文件和历史记录不会受影响。")
+        }
+        .sheet(isPresented: $showingNetworkDiagnosis) {
+            MacNetworkDiagnosisView(model: model)
         }
         .sheet(isPresented: $editingPorts) {
             MacPortEditorSheet(

@@ -255,10 +255,17 @@ extension TransferViewModel {
         return (attributes?[.size] as? NSNumber)?.int64Value ?? 0
     }
 
+    /// 历史记录上限。长时间使用后历史会无界增长，内存与数据库都会被拖垮；
+    /// 这里在写入点截断，TransferStore.save/saveImmediately 再做一次落库兜底。
+    static let maxHistoryItems = 500
+
     func appendHistory(_ item: TransferListItem) {
         // 自动续传等路径可能让同一任务二次收敛；按 ID 去重，避免历史出现重复记录。
         historyTransfers.removeAll { $0.id == item.id }
         historyTransfers.insert(item, at: 0)
+        if historyTransfers.count > Self.maxHistoryItems {
+            historyTransfers = Array(historyTransfers.prefix(Self.maxHistoryItems))
+        }
         persistTransfers()
     }
 
@@ -277,11 +284,44 @@ extension TransferViewModel {
 
     private func resolvedTransferURL(_ item: TransferListItem) -> URL? {
         if let url = item.localURL?.standardizedFileURL,
-           FileManager.default.fileExists(atPath: url.path) { return url }
-        let candidate = URL(fileURLWithPath: receiveDirectory, isDirectory: true)
-            .appendingPathComponent(item.fileName)
-            .standardizedFileURL
+           url.isFileURL,
+           FileManager.default.fileExists(atPath: url.path) {
+            if isUsableLocalFileName(url.lastPathComponent) { return url }
+        }
+        guard let safeName = sanitizedFileName(item.fileName) else { return nil }
+        let base = URL(fileURLWithPath: receiveDirectory, isDirectory: true).standardizedFileURL
+        let candidate = base.appendingPathComponent(safeName, isDirectory: false).standardizedFileURL
+        guard isPathInside(candidate: candidate, base: base) else { return nil }
         return FileManager.default.fileExists(atPath: candidate.path) ? candidate : nil
+    }
+
+    /// 对端可控的文件名：分隔符、相对段、控制字符一律失败关闭。
+    /// 不再用 lastPathComponent 兜底——"../etc/passwd" 会被静默降级成 "passwd"，
+    /// 让调用方误以为名字安全；直接返回 nil，让 UI 走「文件不存在或已被移动」。
+    func sanitizedFileName(_ name: String) -> String? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.contains("/") || trimmed.contains("\\") || trimmed.contains("..") { return nil }
+        for scalar in trimmed.unicodeScalars where scalar.value < 0x20 || scalar.value == 0x7F { return nil }
+        guard trimmed != ".", trimmed != ".." else { return nil }
+        guard trimmed.count <= 255, trimmed.utf8.count <= 1024 else { return nil }
+        return trimmed
+    }
+
+    /// 本机已落盘的绝对路径只做异常字符检查：它不参与路径拼接，
+    /// 因此允许名字里带 ".."（例如 "报告..最终版.pdf"）。
+    private func isUsableLocalFileName(_ name: String) -> Bool {
+        guard !name.isEmpty, name != ".", name != ".." else { return false }
+        for scalar in name.unicodeScalars where scalar.value < 0x20 || scalar.value == 0x7F { return false }
+        return name.count <= 255
+    }
+
+    func isPathInside(candidate: URL, base: URL) -> Bool {
+        let candidatePath = candidate.standardizedFileURL.path
+        let basePath = base.standardizedFileURL.path
+        if candidatePath == basePath { return true }
+        let baseWithSlash = basePath.hasSuffix("/") ? basePath : basePath + "/"
+        return candidatePath.hasPrefix(baseWithSlash)
     }
 
     private func showMissingTransferFileAlert(_ item: TransferListItem) {

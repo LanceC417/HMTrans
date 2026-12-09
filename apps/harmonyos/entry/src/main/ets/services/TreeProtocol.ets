@@ -79,18 +79,21 @@ export function validateTreeEntryPath(rawPath: string): void {
   if (/^[A-Za-z]:/.test(name)) {
     throw new Error(`目录树条目路径非法：${rawPath}`)
   }
+  if (name.length > MAX_TREE_PATH_LENGTH) {
+    throw new Error('目录树条目路径过长')
+  }
+  if (name.indexOf('\u0000') >= 0 || /[\x00-\x1F\x7F]/.test(name)) {
+    throw new Error('目录树条目路径包含非法字符')
+  }
   const components = name.split('/')
   for (let index = 0; index < components.length; index += 1) {
     const component = components[index]
     if (component.length === 0 || component === '.' || component === '..') {
       throw new Error(`目录树条目路径非法：${rawPath}`)
     }
-  }
-  if (name.length > MAX_TREE_PATH_LENGTH) {
-    throw new Error('目录树条目路径过长')
-  }
-  if (name.indexOf('\u0000') >= 0) {
-    throw new Error('目录树条目路径包含非法字符')
+    if (component.length > 255) {
+      throw new Error(`目录树条目路径非法：${rawPath}`)
+    }
   }
 }
 
@@ -99,11 +102,11 @@ export function validateTreeManifest(manifest: TreeManifest, requiresHashes: boo
   if (manifest.type !== 'tree_manifest' || manifest.app !== 'HMTrans') {
     throw new Error('不支持的目录树清单')
   }
-  if (manifest.rootName.length === 0) {
+  if (manifest.rootName.length === 0 || manifest.rootName.length > MAX_TREE_PATH_LENGTH) {
     throw new Error('目录树缺少根目录名称')
   }
   validateTreeEntryPath(manifest.rootName)
-  if (manifest.entries.length > MAX_TREE_ENTRY_COUNT) {
+  if (!Number.isSafeInteger(manifest.entries.length) || manifest.entries.length > MAX_TREE_ENTRY_COUNT) {
     throw new Error('目录树条目过多')
   }
   const seen = new Set<string>()
@@ -124,17 +127,19 @@ export function validateTreeManifest(manifest: TreeManifest, requiresHashes: boo
     if (entry.kind !== 'file') {
       throw new Error(`目录树条目类型非法：${entry.kind}`)
     }
-    if (entry.size < 0) {
+    if (!Number.isSafeInteger(entry.size) || entry.size < 0 || entry.size > MAX_TREE_TOTAL_BYTES) {
       throw new Error('目录树条目大小非法')
     }
-    if (entry.sha256 !== undefined && entry.sha256.length > 0 && entry.sha256.length !== 64) {
-      throw new Error('目录树文件条目 SHA-256 格式非法')
+    if (entry.sha256 !== undefined && entry.sha256.length > 0) {
+      if (entry.sha256.length !== 64 || !/^[0-9a-fA-F]{64}$/.test(entry.sha256)) {
+        throw new Error('目录树文件条目 SHA-256 格式非法')
+      }
     }
-    if (requiresHashes && (entry.sha256 === undefined || entry.sha256.length !== 64)) {
+    if (requiresHashes && (entry.sha256 === undefined || entry.sha256.length !== 64 || !/^[0-9a-fA-F]{64}$/.test(entry.sha256))) {
       throw new Error('目录树文件条目缺少 SHA-256')
     }
     total += entry.size
-    if (total > MAX_TREE_TOTAL_BYTES) {
+    if (!Number.isSafeInteger(total) || total > MAX_TREE_TOTAL_BYTES) {
       throw new Error('目录树总大小超过 512 GiB 上限')
     }
   }

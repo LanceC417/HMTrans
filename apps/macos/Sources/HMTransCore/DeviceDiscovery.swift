@@ -149,7 +149,7 @@ public final class DiscoveryService: @unchecked Sendable {
             screenCastPort: screenCastPort,
             screenCastProtocolVersion: screenCastProtocolVersion,
             screenCastCapabilities: ["receive-h264", "multi-cast-2", "network-test-v1"],
-            transferCapabilities: [hmTransTreeCapability, hmTransStreamingTreeCapability, hmTransTreeDedupCapability]
+            transferCapabilities: [hmTransTreeCapability, hmTransStreamingTreeCapability, hmTransTreeDedupCapability, hmTransLinkWatchCapability]
         )
         let data = try JSONEncoder().encode(info)
         try sendDatagram(fd: fd, data: data, address: address, port: discoveryPort)
@@ -175,7 +175,7 @@ public final class DiscoveryService: @unchecked Sendable {
                     screenCastPort: screenCastPort,
                     screenCastProtocolVersion: screenCastProtocolVersion,
                     screenCastCapabilities: ["receive-h264", "multi-cast-2", "network-test-v1"],
-                    transferCapabilities: [hmTransTreeCapability, hmTransStreamingTreeCapability, hmTransTreeDedupCapability]
+                    transferCapabilities: [hmTransTreeCapability, hmTransStreamingTreeCapability, hmTransTreeDedupCapability, hmTransLinkWatchCapability]
                 )
                 let data = try JSONEncoder().encode(info)
                 try sendBroadcasts(fd: fd, data: data, port: discoveryPort)
@@ -206,7 +206,7 @@ public final class DiscoveryService: @unchecked Sendable {
 
             do {
                 var device = try JSONDecoder().decode(DeviceInfo.self, from: Data(buffer.prefix(count)))
-                guard device.app == "HMTrans", device.deviceId != selfDeviceId else { continue }
+                guard isValidDiscoveryDeviceInfo(device), device.deviceId != selfDeviceId else { continue }
                 let remoteIP = addressString(from: remote)
                 let peerIP = resolvedPeerIPv4(advertised: device.ip, remote: remoteIP)
                 if device.ip != peerIP {
@@ -240,10 +240,22 @@ public final class DiscoveryService: @unchecked Sendable {
 
     private func sendDirectedBeaconIfNeeded(fd: Int32, deviceId: String, address: String) {
         let now = Date()
+        lock.lock()
         if let last = directedReplyAt[deviceId], now.timeIntervalSince(last) < 2 {
+            lock.unlock()
             return
         }
+        if directedReplyAt.count >= 1024 {
+            let cutoff = now.addingTimeInterval(-60)
+            directedReplyAt = directedReplyAt.filter { $0.value > cutoff }
+            if directedReplyAt.count >= 1024 {
+                if let oldest = directedReplyAt.min(by: { $0.value < $1.value })?.key {
+                    directedReplyAt.removeValue(forKey: oldest)
+                }
+            }
+        }
         directedReplyAt[deviceId] = now
+        lock.unlock()
         let info = DeviceInfo(
             deviceName: deviceName,
             platform: platform,
@@ -256,7 +268,7 @@ public final class DiscoveryService: @unchecked Sendable {
             screenCastPort: screenCastPort,
             screenCastProtocolVersion: screenCastProtocolVersion,
             screenCastCapabilities: ["receive-h264", "multi-cast-2", "network-test-v1"],
-            transferCapabilities: [hmTransTreeCapability, hmTransStreamingTreeCapability, hmTransTreeDedupCapability]
+            transferCapabilities: [hmTransTreeCapability, hmTransStreamingTreeCapability, hmTransTreeDedupCapability, hmTransLinkWatchCapability]
         )
         guard let data = try? JSONEncoder().encode(info) else { return }
         // 广播优先：部分手机 VPN/系统策略会拒绝局域网 UDP 单播，但仍能收到广播。
@@ -465,6 +477,26 @@ private func waitBeforeNextBeacon(fd: Int32) {
     // 应用空闲时让内核挂起发现工作线程，避免反复唤醒 RunLoop 或进行短间隔休眠。
     var descriptor = pollfd(fd: fd, events: 0, revents: 0)
     _ = Darwin.poll(&descriptor, 1, 5_000)
+}
+
+func isValidDiscoveryDeviceInfo(_ info: DeviceInfo) -> Bool {
+    guard info.app == "HMTrans" else { return false }
+    guard info.deviceId.count >= 1, info.deviceId.count <= 128 else { return false }
+    guard info.deviceName.count >= 1, info.deviceName.count <= 128 else { return false }
+    guard info.platform.count >= 1, info.platform.count <= 64 else { return false }
+    guard info.version.count >= 1, info.version.count <= 32 else { return false }
+    guard isUsableIPv4(info.ip) else { return false }
+    guard info.port != 0 else { return false }
+    if let fp = info.identityFingerprint { guard fp.count <= 256 else { return false } }
+    if let ack = info.acknowledgedDeviceId { guard ack.count >= 1, ack.count <= 128 else { return false } }
+    if let name = info.networkName { guard name.count <= 128 else { return false } }
+    if let sv = info.systemVersion { guard sv.count <= 128 else { return false } }
+    if let scv = info.screenCastProtocolVersion { guard scv.count <= 32 else { return false } }
+    if let caps = info.screenCastCapabilities { guard caps.count <= 16 else { return false }; for c in caps { guard c.count <= 64 else { return false } } }
+    if let caps = info.transferCapabilities { guard caps.count <= 16 else { return false }; for c in caps { guard c.count <= 64 else { return false } } }
+    let allStrings: [String] = [info.deviceId, info.deviceName, info.platform, info.version, info.ip] + (info.identityFingerprint.map { [$0] } ?? [])
+    for s in allStrings { if s.contains("\u{0000}") { return false }; for scalar in s.unicodeScalars { if scalar.value < 0x20, scalar.value != 0x09 { return false } } }
+    return true
 }
 
 private func lastErrnoText() -> String {

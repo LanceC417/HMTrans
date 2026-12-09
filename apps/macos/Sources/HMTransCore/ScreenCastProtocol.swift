@@ -268,6 +268,10 @@ public struct ScreenCastPacketParser: Sendable {
 
     public mutating func append(_ data: Data) throws -> [ScreenCastPacket] {
         buffer.append(data)
+        guard buffer.count <= 16 * 1024 * 1024 else {
+            buffer.removeAll()
+            throw HMTransError.protocolError("投屏数据缓冲超过 16 MiB 上限")
+        }
         var packets: [ScreenCastPacket] = []
         while buffer.count >= screenCastHeaderLength {
             let headerData = Data(buffer.prefix(screenCastHeaderLength))

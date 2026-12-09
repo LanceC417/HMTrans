@@ -1,7 +1,7 @@
 import { describe, expect, it } from '@ohos/hypium'
 import { common } from '@kit.AbilityKit'
 import { picker } from '@kit.CoreFileKit'
-import { DeviceInfo, FileMeta, TreeEntryResult } from '../main/ets/common/Protocol'
+import { DeviceInfo, FileMeta, LinkWatchFrame, TreeEntryResult, linkWatchAuthenticationText } from '../main/ets/common/Protocol'
 import { HMTDocumentPicker, PadTransferController, PadTransferHost } from '../main/ets/controllers/PadTransferController'
 import { PadNetworkController } from '../main/ets/controllers/PadNetworkController'
 import { PadNetworkHost } from '../main/ets/controllers/PadNetworkHost'
@@ -55,6 +55,8 @@ import {
   authenticatedUnpairRequest,
   verifyFileMetaAuthentication,
   verifyUnpairRequest,
+  verifyLinkWatchFrame,
+  matchesLinkWatchAck,
 } from '../main/ets/common/PairingSecurity'
 
 class StalledAcknowledgementSender {
@@ -98,6 +100,8 @@ class DeferredUiTransferHost implements PadTransferHost {
   updateBackgroundTransferActivity(_active: boolean): void {}
 
   resumeWaitingTransfers(_device: DeviceInfo): void {}
+
+  scheduleWaitingTransferRetry(_id: string): void {}
 
   confirmCancellation(_title: string, _message: string): Promise<number> {
     return Promise.resolve(0)
@@ -227,6 +231,7 @@ class NetworkTestHost implements PadNetworkHost {
   selectedDeviceIds: Array<string> = []
   trustedDeviceIds: Array<string> = ['mac-id']
   reconnectingDeviceIds: Array<string> = []
+  watchReachableDeviceIds: Array<string> = []
   currentTransfers: Array<TransferListItem> = []
   pairingCode: string = ''
   pairingSeconds: number = 0
@@ -253,6 +258,8 @@ class NetworkTestHost implements PadNetworkHost {
   async forgetTrustedDevice(_deviceId: string, _statusMessage: string): Promise<void> {}
   async rememberDevice(_device: DeviceInfo): Promise<void> {}
   isTrusted(deviceId?: string): boolean { return deviceId === 'mac-id' }
+  resumeWaitingTransfers(_device: DeviceInfo): void {}
+  scheduleWaitingTransferRetry(_id: string): void {}
   identityMatches(deviceId?: string, fingerprint?: string): boolean {
     return deviceId === 'mac-id' && fingerprint === 'mac-fingerprint'
   }
@@ -562,7 +569,9 @@ export default function protocolAndStateTest(): void {
       expect(item.progress).assertEqual(100)
       expect(item.state).assertEqual('已完成')
       expect(item.localPath).assertEqual('/download/video.mp4')
-      expect(item.detail.startsWith('发送完成')).assertTrue()
+      expect(item.detail.startsWith('发送完成')).assertFalse()
+      expect(item.detail.indexOf('MP4') >= 0).assertTrue()
+      expect(item.detail.indexOf('200 B') >= 0).assertTrue()
     })
 
     it('keeps the picker-time target when a deep folder selection outlives discovery', 0, async () => {
@@ -736,10 +745,14 @@ export default function protocolAndStateTest(): void {
       const context = { filesDir: '/data/app/files' } as common.UIAbilityContext
       const pickerUri = 'file://docs/storage/Users/currentUser/Images/%E5%8E%86%E5%8F%B2%E5%9B%BE%E5%BA%93'
       const stagedDirectory = `${context.filesDir}/HMTrans/Staging/Sources/transfer-tree/历史图库`
+      const fakeEntries: Array<TreeSourceEntry> = [{
+        entry: { path: '历史图库/a.jpg', kind: 'file', size: 8, sha256: '0'.repeat(64) },
+        path: `${stagedDirectory}/a.jpg`,
+      }]
       const fakeTree: TreeSource = {
         transferId: 'transfer-tree',
         rootName: '历史图库',
-        entries: [{ path: '历史图库/a.jpg', kind: 'file', size: 8, sha256: '0'.repeat(64) }],
+        entries: fakeEntries,
         manifestText: '{}', manifestSha256: 'f'.repeat(64), totalSize: 8, fileCount: 1, version: 1,
       }
       const builtRoots: Array<string> = []
@@ -966,6 +979,29 @@ export default function protocolAndStateTest(): void {
       let rejected = false
       try { await cipher.decrypt(sealed, modifiedHeader) } catch (_) { rejected = true }
       expect(rejected).assertTrue()
+    })
+
+    it('orders watch authentication fields and rejects stale or misdirected acknowledgements', 0, () => {
+      const secret = '22'.repeat(32)
+      const now = 1700000000000
+      const request: LinkWatchFrame = {
+        type: 'link_watch', requesterDeviceId: 'fixture-mac', targetDeviceId: 'fixture-pad',
+        requestId: '00000000-0000-4000-8000-000000000001', issuedAt: now,
+        signature: '2f334a8d4912fdb0628e37e2ed243e4d4651082adac35826885431b4c5b1b599',
+      }
+      const ack: LinkWatchFrame = {
+        type: 'link_watch_ack', requesterDeviceId: request.requesterDeviceId, targetDeviceId: 'different-pad',
+        requestId: request.requestId, issuedAt: now,
+        signature: 'a014f31d5dfe6770c890f3babfb581756c22836af3d107919ba3ef6008a02bee',
+      }
+      // The host TextEncoder mock reports zero bytes. Real UTF-8 lengths and the HMAC
+      // are exercised by the native interoperability fixture.
+      expect(linkWatchAuthenticationText(request).replace(/(^|\|)\d+:/g, '$1')).assertEqual(
+        'link_watch|fixture-mac|fixture-pad|00000000-0000-4000-8000-000000000001|1700000000000')
+      expect(verifyLinkWatchFrame(request, secret, now + 16000)).assertFalse()
+      expect(verifyLinkWatchFrame(request, 'invalid-secret', now)).assertFalse()
+      expect(matchesLinkWatchAck(request, request, secret)).assertFalse()
+      expect(matchesLinkWatchAck(ack, request, secret)).assertFalse()
     })
 
     it('rejects media ciphertext replayed after a TCP reconnect', 0, async () => {

@@ -586,33 +586,44 @@ function captureOptions(resolution: CastResolution, requestedFrameRate: number):
   const frameRate = requestedFrameRate === 30 ? 30 : 60
   const spec = CAST_RESOLUTION_SPECS.find((candidate: CastResolutionSpec) => candidate.value === resolution) ??
     CAST_RESOLUTION_SPECS[1]
-  const width = spec.longEdge
-  const height = evenDimension(Math.round(width / currentScreenAspectRatio()))
+  const size = currentCaptureSize(spec.longEdge)
   const bitrate = resolution === '720p' ? (frameRate === 60 ? 7 : 5) :
     resolution === '2k' ? (frameRate === 60 ? 24 : 16) : (frameRate === 60 ? 14 : 9)
-  return { width, height, frameRate, bitrate: bitrate * 1024 * 1024 }
+  return { width: size.width, height: size.height, frameRate, bitrate: bitrate * 1024 * 1024 }
 }
 
-/**
- * 编码画布始终以横向的长边 × 短边描述；系统的画布旋转能力负责处理运行中的横竖屏切换。
- * 读取失败时回退到原 MatePad 比例，确保投屏不会影响文件互传主流程。
- */
-function currentScreenAspectRatio(): number {
+interface CaptureCanvasSize {
+  width: number
+  height: number
+}
+
+/** 用开始投屏时的方向配置采集和 H.264 编码画布；固定画布声明同步发给 Mac。 */
+function currentCaptureSize(longEdge: number): CaptureCanvasSize {
   try {
     const currentDisplay = display.getDefaultDisplaySync()
-    const longEdge = Math.max(currentDisplay.width, currentDisplay.height)
-    const shortEdge = Math.min(currentDisplay.width, currentDisplay.height)
-    if (shortEdge > 0) {
-      const ratio = longEdge / shortEdge
-      // 排除外接显示器或系统临时上报的异常尺寸，避免生成编码器不接受的画布。
-      if (ratio >= 1.2 && ratio <= 2.5) return ratio
-    }
-  } catch (_) {}
-  return 1920 / 1260
+    const orientation = currentDisplay.orientation
+    const portrait = orientation === display.Orientation.PORTRAIT ||
+      orientation === display.Orientation.PORTRAIT_INVERTED
+    const landscape = orientation === display.Orientation.LANDSCAPE ||
+      orientation === display.Orientation.LANDSCAPE_INVERTED
+    return captureCanvasSize(longEdge, currentDisplay.width, currentDisplay.height,
+      portrait || (!landscape && currentDisplay.height > currentDisplay.width))
+  } catch (_) {
+    return captureCanvasSize(longEdge, 1920, 1260, false)
+  }
+}
+
+function captureCanvasSize(longEdge: number, displayWidth: number, displayHeight: number,
+  portrait: boolean): CaptureCanvasSize {
+  const displayShortEdge = Math.min(displayWidth, displayHeight)
+  const reportedRatio = displayShortEdge > 0 ? Math.max(displayWidth, displayHeight) / displayShortEdge : 0
+  const ratio = reportedRatio >= 1 && reportedRatio <= 2.5 ? reportedRatio : 1920 / 1260
+  const shortEdge = evenDimension(Math.round(longEdge / ratio))
+  return portrait ? { width: shortEdge, height: longEdge } : { width: longEdge, height: shortEdge }
 }
 
 function evenDimension(value: number): number {
-  const clamped = Math.max(360, Math.min(value, 2160))
+  const clamped = Math.max(360, Math.min(value, 2560))
   return clamped % 2 === 0 ? clamped : clamped - 1
 }
 

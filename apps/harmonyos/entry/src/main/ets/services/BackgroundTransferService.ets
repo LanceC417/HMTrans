@@ -305,8 +305,10 @@ export class BackgroundTransferService {
    * force 用于应用启动恢复、任务终态等必须立即刷新卡片的场景。
    */
   async syncTransferTasks(context: common.UIAbilityContext, tasks: Array<BackgroundTransferTaskInfo>,
-    force: boolean = false): Promise<void> {
+    force: boolean = false, suppressDuplicateLiveViewNotification: boolean = false): Promise<void> {
     this.lastContext = context
+    const visibilityChanged = this.suppressDuplicateLiveViewNotification !== suppressDuplicateLiveViewNotification
+    this.suppressDuplicateLiveViewNotification = suppressDuplicateLiveViewNotification
     this.transferTasks = tasks
     if (tasks.length > 0 && this.enabled && !notificationPermissionGranted &&
       !notificationPermissionRequested && !this.permissionEnsureInFlight) {
@@ -328,7 +330,7 @@ export class BackgroundTransferService {
       this.clearCancelRetryTimer()
     }
     this.refreshWaitingWindow()
-    this.scheduleNotificationUpdate(context, force)
+    this.scheduleNotificationUpdate(context, force || visibilityChanged)
     await this.enqueueBackgroundReconcile(context)
   }
 
@@ -564,8 +566,10 @@ export class BackgroundTransferService {
 
   // MARK: - 进度通知
 
+  private suppressDuplicateLiveViewNotification: boolean = false
+
   private shouldShowProgressNotification(): boolean {
-    if (!this.enabled) return false
+    if (!this.enabled || this.suppressDuplicateLiveViewNotification) return false
     if (this.runningTaskCount() > 0) return true
     return this.waitingTaskCount() > 0 && !this.waitingExpired
   }
@@ -762,6 +766,7 @@ export class BackgroundTransferService {
 
   private async publishNotification(context: common.UIAbilityContext,
     view: TransferNotificationView): Promise<void> {
+    if (!this.shouldShowProgressNotification()) return
     if (!this.canPublishProgressNotification()) {
       // 未授权时 publish 必定失败：只记录一次并跳过，避免每个进度回调都刷一条错误日志。
       // 系统长时任务通知仍由系统发布，传输/校验完全不受影响。
@@ -775,6 +780,7 @@ export class BackgroundTransferService {
     const pauseAgent = await this.optionalActionAgent(context, 'pause_all', PAUSE_ACTION_REQUEST_CODE)
     const cancelAgent = await this.optionalActionAgent(context, 'cancel_all', CANCEL_ACTION_REQUEST_CODE)
     const templateSupported = await this.isTemplateSupported()
+    if (!this.shouldShowProgressNotification()) return
     try {
       await notificationManager.publish(this.createNotificationRequest(view, templateSupported,
         openAgent, pauseAgent, cancelAgent))
@@ -793,6 +799,7 @@ export class BackgroundTransferService {
       // 模板可能因系统版本/渠道被拒绝：退回纯文本卡片，至少保证控制入口存在。
       logWarn('BG-NOTIFY-TEMPLATE-FALLBACK', errorText(err))
       this.templateSupported = false
+      if (!this.shouldShowProgressNotification()) return
       try {
         await notificationManager.publish(this.createNotificationRequest(view, false,
           openAgent, pauseAgent, cancelAgent))
@@ -800,6 +807,9 @@ export class BackgroundTransferService {
         // 纯文本卡片也失败时只记日志：通知不可用不能中断传输。
         logWarn('BG-NOTIFY-FALLBACK-FAIL', errorText(fallbackErr))
       }
+    } finally {
+      // We already hold notificationChain; don't enqueue a cancellation behind this publish.
+      if (!this.shouldShowProgressNotification()) await this.cancelNotificationInternal()
     }
   }
 

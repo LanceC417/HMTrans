@@ -19,6 +19,7 @@ import {
   TransferResult,
   LinkPing,
   LinkPong,
+  LinkWatchFrame,
   createFileMeta,
   createPairingResponse,
   createUnpairResponse,
@@ -57,6 +58,10 @@ import { ControlLineInbox } from './ControlLineInbox'
 import {
   authenticateFileMeta,
   authenticateTreeEntry,
+  createLinkWatchFrame,
+  matchesLinkWatchAck,
+  signLinkWatchFrame,
+  verifyLinkWatchFrame,
   HMTRANS_SECURITY_VERSION,
   PairingInitiatorSession,
   PairingResponderSession,
@@ -78,6 +83,12 @@ function sha256Text(text: string): string {
 
 const MAX_CONTROL_LINE_CHARS: number = 64 * 1024
 const MAX_ACTIVE_CONNECTIONS: number = 16
+const MAX_INCOMING_WATCHES: number = 6
+const FIRST_CONTROL_FRAME_TIMEOUT_MS: number = 4000
+const LINK_WATCH_INTERVAL_MS: number = 2000
+const LINK_WATCH_ACK_TIMEOUT_MS: number = 1500
+const LINK_WATCH_SERVER_LEASE_MS: number = 3700
+const LINK_WATCH_FRESHNESS_MS: number = 15000
 // 对端发完最后一帧就会立刻断开：Mac 侧配对、解绑和校验回执都是 send 完即 return，
 // 由 defer 关闭连接，因此 close 常和最后一条 message 前后脚到达。若立即判定中断，
 // 正常结束会被误伤成失败（配对必现失败）。延后一拍让在途数据先被消费，真正的断线
@@ -134,6 +145,17 @@ export interface TransferCallbacks {
    * 上层必须据此刷新在线状态，否则本机探测超时时状态会反复翻转。
    */
   onLinkPing?: (requesterDeviceId: string) => void
+  linkWatchSecret?: (requesterDeviceId: string) => string | undefined
+  onLinkWatchPresence?: (requesterDeviceId: string, present: boolean) => void
+}
+
+export interface LinkWatchHandle {
+  cancel: () => void
+}
+
+export interface LinkWatchCallbacks {
+  onConfirmed: () => void
+  onClosed: (confirmed: boolean) => void
 }
 
 /** 将发送参数收敛到一个对象，避免调用方因位置参数过多而传错字段。 */
@@ -301,10 +323,42 @@ class TransferSessionControl {
   }
 }
 
-function safeReceiveFileName(fileName: string): string {
+export function safeReceiveFileName(fileName: string): string {
   const trimmed = fileName.trim()
-  const baseName = trimmed.length > 0 ? trimmed : `HMTrans-${Date.now()}`
-  return baseName.replace(/[\/\\:\*\?"<>\|]/g, '_')
+  if (trimmed.length === 0 || trimmed === '.' || trimmed === '..') return `HMTrans-${Date.now()}`
+  let baseName = trimmed.replace(/[\x00-\x1F\x7F]/g, '_')
+  baseName = baseName.replace(/[\/\\:\*\?\"<>\|]/g, '_')
+  if (baseName === '.' || baseName === '..' || baseName.length === 0) return `HMTrans-${Date.now()}`
+  if (baseName.length > 255) baseName = baseName.substring(0, 255)
+  return baseName
+}
+
+/** 供回归测试校验 FileMeta 防御性规则：与接收端实际判定完全一致。 */
+export function isValidFileMetaForReceive(meta: FileMeta): boolean {
+  if (meta.type !== 'file_meta' || meta.app !== APP_NAME || meta.version !== PROTOCOL_VERSION) return false
+  if (meta.transferId.length === 0 || meta.transferId.length > 256) return false
+  if (meta.fileName.length === 0 || meta.fileName.length > 1024) return false
+  if (!Number.isSafeInteger(meta.fileSize) || meta.fileSize < 0 || meta.fileSize > 512 * 1024 * 1024 * 1024) return false
+  if (!Number.isSafeInteger(meta.chunkSize) || meta.chunkSize <= 0 || meta.chunkSize > 4 * 1024 * 1024) return false
+  if (!Number.isSafeInteger(meta.totalChunks) || meta.totalChunks < 0 || meta.totalChunks > 1000000) return false
+  if (meta.sha256.length !== 64 || !/^[0-9a-fA-F]{64}$/.test(meta.sha256)) return false
+  if (meta.payloadKind !== undefined && ['file', 'zip', 'tree'].indexOf(meta.payloadKind) < 0) return false
+  if (meta.sourceKind !== undefined && ['file', 'folder'].indexOf(meta.sourceKind) < 0) return false
+  if (meta.manifestSize !== undefined && (!Number.isSafeInteger(meta.manifestSize) || meta.manifestSize < 0 || meta.manifestSize > 32 * 1024 * 1024)) return false
+  if (meta.entryCount !== undefined && (!Number.isSafeInteger(meta.entryCount) || meta.entryCount < 0 || meta.entryCount > 100000)) return false
+  if (/[\x00-\x1F\x7F]/.test(meta.transferId) || /[\x00-\x1F\x7F]/.test(meta.fileName)) return false
+  return true
+}
+
+/** 配对限次记录：ArkTS 不允许用对象字面量做类型声明（arkts-no-obj-literals-as-types），必须显式声明类。 */
+class PairingAttemptRecord {
+  count: number
+  firstAt: number
+
+  constructor(count: number, firstAt: number) {
+    this.count = count
+    this.firstAt = firstAt
+  }
 }
 
 export class TcpTransferService {
@@ -316,12 +370,40 @@ export class TcpTransferService {
   private cancelledIncomingTransferIDs: Set<string> = new Set()
   /// 正在接收中的目录树任务：同一 transferId 只允许一个写入者，避免并发连接写坏同一目录。
   private activeTreeTransferIDs: Set<string> = new Set()
+  private pairingAttempts: Map<string, PairingAttemptRecord> = new Map()
+
+  public clearPairingAttempts(deviceId?: string): void {
+    if (deviceId !== undefined) this.pairingAttempts.delete(deviceId)
+    else this.pairingAttempts.clear()
+  }
   private zipSafetyService: ZipSafetyService = new ZipSafetyService()
   /** 本机设备 ID，用于应答 link_ping 与校验对端身份。由页面在启动接收服务前写入。 */
+  private lastWatchIssuedAt: Map<string, number> = new Map()
   private localDeviceId: string = ''
 
   setLocalDeviceId(deviceId: string): void {
     this.localDeviceId = deviceId
+  }
+
+  public isPairingRateLimited(deviceId: string): boolean {
+    const now = Date.now()
+    const windowMs = 5 * 60 * 1000
+    const maxAttempts = 5
+    const record = this.pairingAttempts.get(deviceId)
+    if (!record) {
+      this.pairingAttempts.set(deviceId, new PairingAttemptRecord(1, now))
+      return false
+    }
+    if (now - record.firstAt > windowMs) {
+      this.pairingAttempts.set(deviceId, new PairingAttemptRecord(1, now))
+      return false
+    }
+    record.count += 1
+    this.pairingAttempts.set(deviceId, record)
+    if (record.count > maxAttempts) {
+      return true
+    }
+    return false
   }
 
   pauseTransfer(transferId: string): void {
@@ -867,6 +949,52 @@ export class TcpTransferService {
     }
   }
 
+  /** 建立一条长连接，只有对应的签名 ACK 才证明对端存活。 */
+  startLinkWatch(host: string, port: number, requesterDeviceId: string, targetDeviceId: string,
+    secret: string, callbacks: LinkWatchCallbacks): LinkWatchHandle {
+    const client = socket.constructTCPSocketInstance()
+    const inbox = new ControlLineInbox()
+    let finished = false
+    let confirmed = false
+    let timer: number | undefined
+    const finish = (cancelled: boolean): void => {
+      if (finished) return
+      finished = true
+      if (timer !== undefined) clearTimeout(timer)
+      inbox.fail(new Error(cancelled ? 'link_watch_cancelled' : 'link_watch_closed'))
+      client.close().catch(() => {})
+      if (!cancelled) callbacks.onClosed(confirmed)
+    }
+    client.on('message', (info: socket.SocketMessageInfo) => inbox.append(info.message))
+    client.on('error', () => finish(false))
+    client.on('close', () => finish(false))
+    const ping = async (): Promise<void> => {
+      if (finished) return
+      const request = createLinkWatchFrame(requesterDeviceId, targetDeviceId, secret)
+      const exchange = async (): Promise<string> => {
+        await client.send({ data: encodeJsonLine(request) })
+        return await inbox.nextLine()
+      }
+      const line = await withTimeout(exchange(), LINK_WATCH_ACK_TIMEOUT_MS, 'link_watch_ack_timeout')
+      if (finished) return
+      const ack = parseJsonLine<LinkWatchFrame>(line)
+      if (!matchesLinkWatchAck(ack, request, secret)) throw new Error('link_watch_ack_invalid')
+      confirmed = true
+      callbacks.onConfirmed()
+      if (!finished) timer = setTimeout(() => ping().catch(() => finish(false)), LINK_WATCH_INTERVAL_MS)
+    }
+    void (async (): Promise<void> => {
+      try {
+        await withTimeout(client.connect({ address: { address: host, port }, timeout: LINK_WATCH_ACK_TIMEOUT_MS }),
+          LINK_WATCH_ACK_TIMEOUT_MS, 'link_watch_connect_timeout')
+        await ping()
+      } catch (_) {
+        finish(false)
+      }
+    })()
+    return { cancel: (): void => finish(true) }
+  }
+
   async startReceiver(context: common.UIAbilityContext, port: number, callbacks: TransferCallbacks, receiveDirectory?: string): Promise<void> {
     if (this.server) {
       callbacks.onStatus('已经在监听')
@@ -882,6 +1010,8 @@ export class TcpTransferService {
       callbacks.onStatus(`接收服务错误：${errorText(err)}`)
       this.closeReceiver(server).catch(() => {})
     })
+
+    const watchPeers: Set<string> = new Set()
 
     server.on('connect', async (connection: socket.TCPSocketConnection) => {
       if (this.activeConnections.length >= MAX_ACTIVE_CONNECTIONS) {
@@ -904,11 +1034,18 @@ export class TcpTransferService {
       let connectionFinished = false
       let idleTimer: number | undefined
       let treeQueue: TreeByteQueue | undefined
+      let watchPeer = ''
+      let firstControlFrameRead = false
+      let watchProtocol = false
 
       /** 所有退出路径共用一个幂等清理入口，避免重复关闭文件、套接字和后台活动。 */
       const finishConnection = async (): Promise<void> => {
         if (connectionFinished) return
         connectionFinished = true
+        if (watchPeer.length > 0) {
+          watchPeers.delete(watchPeer)
+          callbacks.onLinkWatchPresence?.(watchPeer, false)
+        }
         if (idleTimer !== undefined) {
           clearTimeout(idleTimer)
           idleTimer = undefined
@@ -936,11 +1073,11 @@ export class TcpTransferService {
         await finishConnection()
       }
 
-      const resetIdleTimer = (): void => {
+      const resetIdleTimer = (timeoutMs: number = RECEIVE_IDLE_TIMEOUT_MS): void => {
         if (idleTimer !== undefined) clearTimeout(idleTimer)
         idleTimer = setTimeout(() => {
           interruptConnection('receive_idle_timeout').catch(() => {})
-        }, RECEIVE_IDLE_TIMEOUT_MS)
+        }, timeoutMs)
       }
       const reportReceiveProgress = (): void => {
         if (!meta) return
@@ -949,7 +1086,7 @@ export class TcpTransferService {
         lastProgressAt = now
         callbacks.onProgress(received, meta.fileSize, meta)
       }
-      resetIdleTimer()
+      resetIdleTimer(FIRST_CONTROL_FRAME_TIMEOUT_MS)
 
       /** 完成统一的校验、发布和回执流程，零字节文件也会走到这里。 */
       const finalizeIncoming = async (): Promise<void> => {
@@ -1009,7 +1146,7 @@ export class TcpTransferService {
         }
         messageTail = messageTail.then(async () => {
           if (connectionFinished) return
-          resetIdleTimer()
+          if (firstControlFrameRead && watchPeer.length === 0) resetIdleTimer()
           try {
           if (!meta) {
             const lines = reader.append(info.message)
@@ -1018,6 +1155,48 @@ export class TcpTransferService {
             }
 
             const envelope = parseJsonLine<MessageEnvelope>(lines[0])
+            if (watchPeer.length > 0 || envelope.type === 'link_watch') {
+              watchProtocol = true
+              // 一条连接只允许固定已配对身份的递增心跳。错误帧不得续期。
+              for (const line of lines) {
+                if (line.length > 2048) throw new Error('link_watch_frame_too_large')
+                const request = parseJsonLine<LinkWatchFrame>(line)
+                if (!request || request.type !== 'link_watch' ||
+                  typeof request.requesterDeviceId !== 'string' || request.requesterDeviceId.length > 128 ||
+                  request.targetDeviceId !== this.localDeviceId ||
+                  (watchPeer.length > 0 && request.requesterDeviceId !== watchPeer) ||
+                  pairingRequest !== undefined) throw new Error('link_watch_identity_invalid')
+                const secret = callbacks.linkWatchSecret?.(request.requesterDeviceId)
+                const now = Date.now()
+                if (!secret || !verifyLinkWatchFrame(request, secret, now)) throw new Error('link_watch_authentication_failed')
+                this.lastWatchIssuedAt.forEach((issuedAt: number, peerId: string) => {
+                  if (now - issuedAt > LINK_WATCH_FRESHNESS_MS) this.lastWatchIssuedAt.delete(peerId)
+                })
+                if (request.issuedAt <= (this.lastWatchIssuedAt.get(request.requesterDeviceId) ?? 0)) {
+                  throw new Error('link_watch_replay')
+                }
+                const firstWatchFrame = watchPeer.length === 0
+                if (firstWatchFrame) {
+                  if (watchPeers.size >= MAX_INCOMING_WATCHES || watchPeers.has(request.requesterDeviceId)) {
+                    throw new Error('link_watch_capacity')
+                  }
+                  watchPeer = request.requesterDeviceId
+                  watchPeers.add(watchPeer)
+                }
+                this.lastWatchIssuedAt.set(watchPeer, request.issuedAt)
+                resetIdleTimer(LINK_WATCH_SERVER_LEASE_MS)
+                const ack = signLinkWatchFrame('link_watch_ack', request.requesterDeviceId,
+                  request.targetDeviceId, request.requestId, request.issuedAt, secret)
+                await withTimeout(connection.send({ data: encodeJsonLine(ack) }),
+                  LINK_WATCH_ACK_TIMEOUT_MS, 'link_watch_ack_send_timeout')
+                if (firstWatchFrame && !connectionFinished) callbacks.onLinkWatchPresence?.(watchPeer, true)
+              }
+              return
+            }
+            if (!firstControlFrameRead) {
+              firstControlFrameRead = true
+              resetIdleTimer()
+            }
             if (envelope.type === 'link_ping') {
               // 保活探测不携带任何业务数据，必须立即回执并释放连接，
               // 不能进入文件接收状态机，也不能占用接收连接配额。
@@ -1060,6 +1239,20 @@ export class TcpTransferService {
                 request.targetDeviceId.length > 0 && request.targetFingerprint.length > 0 &&
                 request.requestId.length > 0 && request.requesterPublicKey.length > 0 &&
                 request.securityVersion === HMTRANS_SECURITY_VERSION
+              if (compatible && this.isPairingRateLimited(request.requesterDeviceId)) {
+                const challenge: PairingChallenge = {
+                  type: 'pairing_challenge',
+                  accepted: false,
+                  requestId: request.requestId,
+                  responderPublicKey: '',
+                  proof: '',
+                  securityVersion: HMTRANS_SECURITY_VERSION,
+                  reason: 'rate_limited',
+                }
+                await connection.send({ data: encodeJsonLine(challenge) })
+                await finishConnection()
+                return
+              }
               const code = compatible ? await callbacks.onPairingCode(request) : undefined
               if (!compatible || code === undefined) {
                 const challenge: PairingChallenge = {
@@ -1106,9 +1299,41 @@ export class TcpTransferService {
 
             meta = parseJsonLine<FileMeta>(lines[0])
             if (meta.type !== 'file_meta' || meta.app !== APP_NAME || meta.version !== PROTOCOL_VERSION ||
-              meta.transferId.length === 0 || !Number.isSafeInteger(meta.fileSize) || meta.fileSize < 0 ||
-              !Number.isSafeInteger(meta.chunkSize) || meta.chunkSize <= 0 ||
-              !Number.isSafeInteger(meta.totalChunks) || meta.totalChunks < 0 || meta.sha256.length !== 64) {
+              meta.transferId.length === 0 || meta.transferId.length > 256 || meta.fileName.length === 0 || meta.fileName.length > 1024 ||
+              !Number.isSafeInteger(meta.fileSize) || meta.fileSize < 0 || meta.fileSize > 512 * 1024 * 1024 * 1024 ||
+              !Number.isSafeInteger(meta.chunkSize) || meta.chunkSize <= 0 || meta.chunkSize > 4 * 1024 * 1024 ||
+              !Number.isSafeInteger(meta.totalChunks) || meta.totalChunks < 0 || meta.totalChunks > 1000000 || meta.sha256.length !== 64 || !/^[0-9a-fA-F]{64}$/.test(meta.sha256)) {
+              await connection.send({ data: encodeJsonLine(createReceiveDecision(false, 'invalid_meta')) })
+              await finishConnection()
+              return
+            }
+            // 额外防御：校验 payloadKind / sourceKind 枚举与声明大小一致性
+            if (meta.payloadKind !== undefined && ['file', 'zip', 'tree'].indexOf(meta.payloadKind) < 0) {
+              await connection.send({ data: encodeJsonLine(createReceiveDecision(false, 'invalid_meta')) })
+              await finishConnection()
+              return
+            }
+            if (meta.sourceKind !== undefined && ['file', 'folder'].indexOf(meta.sourceKind) < 0) {
+              await connection.send({ data: encodeJsonLine(createReceiveDecision(false, 'invalid_meta')) })
+              await finishConnection()
+              return
+            }
+            if (meta.manifestSize !== undefined && (!Number.isSafeInteger(meta.manifestSize) || meta.manifestSize < 0 || meta.manifestSize > 32 * 1024 * 1024)) {
+              await connection.send({ data: encodeJsonLine(createReceiveDecision(false, 'invalid_meta')) })
+              await finishConnection()
+              return
+            }
+            if (meta.entryCount !== undefined && (!Number.isSafeInteger(meta.entryCount) || meta.entryCount < 0 || meta.entryCount > 100000)) {
+              await connection.send({ data: encodeJsonLine(createReceiveDecision(false, 'invalid_meta')) })
+              await finishConnection()
+              return
+            }
+            if (meta.transferId.length > 0 && /[\x00-\x1F\x7F]/.test(meta.transferId)) {
+              await connection.send({ data: encodeJsonLine(createReceiveDecision(false, 'invalid_meta')) })
+              await finishConnection()
+              return
+            }
+            if (meta.fileName.length > 0 && /[\x00-\x1F\x7F]/.test(meta.fileName)) {
               await connection.send({ data: encodeJsonLine(createReceiveDecision(false, 'invalid_meta')) })
               await finishConnection()
               return
@@ -1255,6 +1480,10 @@ export class TcpTransferService {
 
           await finalizeIncoming()
           } catch (err) {
+            if (watchProtocol) {
+              await finishConnection()
+              return
+            }
             const errorDetail = errorText(err)
             const storageFull = errorDetail.indexOf('ENOSPC') >= 0 || errorDetail.indexOf('No space') >= 0 ||
               errorDetail.indexOf('errno:28') >= 0 || errorDetail.indexOf('code:28') >= 0

@@ -24,8 +24,10 @@ interface ZipEntrySizes {
 /** 在系统 ZIP 解压器运行前拒绝路径穿越和绝对路径。 */
 export function validateZipEntryName(rawName: string): void {
   const name = rawName.replace(/\\/g, '/')
+  if (name.length === 0 || name.length > 4096) throw new Error('文件夹归档包含不安全路径')
+  if (name.indexOf('\u0000') >= 0 || /[\x00-\x1F\x7F]/.test(name)) throw new Error('文件夹归档包含不安全路径')
   const components = name.split('/')
-  if (name.startsWith('/') || /^[A-Za-z]:\//.test(name) || components.indexOf('..') >= 0) {
+  if (name.startsWith('/') || /^[A-Za-z]:\//.test(name) || components.indexOf('..') >= 0 || components.indexOf('.') >= 0 || components.indexOf('') >= 0) {
     throw new Error('文件夹归档包含不安全路径')
   }
 }

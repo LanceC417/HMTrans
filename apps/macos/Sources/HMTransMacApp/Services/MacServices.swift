@@ -66,7 +66,7 @@ private final class FileMetadataReplayGuard: @unchecked Sendable {
     private let maximumEntries = 2_048
 
     func accept(_ meta: FileMeta) -> Bool {
-        guard let id = meta.authenticationId, !id.isEmpty else { return false }
+        guard let id = meta.authenticationId, !id.isEmpty, id.count <= 128, id.utf8.count <= 256 else { return false }
         let now = Date().timeIntervalSince1970
         return lock.withLock {
             seen = seen.filter { now - $0.value <= retention }
@@ -83,8 +83,18 @@ private final class FileMetadataReplayGuard: @unchecked Sendable {
 private let fileMetadataReplayGuard = FileMetadataReplayGuard()
 
 func confirmIncomingFile(_ meta: FileMeta) -> Bool {
-    guard TrustedDevicesStore.matches(meta.senderDeviceId, fingerprint: meta.senderFingerprint),
-          let sharedSecret = TrustedDevicesStore.sharedSecret(for: meta.senderDeviceId)
+    guard let authId = meta.authenticationId, !authId.isEmpty, authId.count <= 128, authId.utf8.count <= 256 else { return false }
+    guard !meta.fileName.isEmpty, meta.fileName.count <= 255, meta.fileName.utf8.count <= 1024 else { return false }
+    let last = (meta.fileName as NSString).lastPathComponent
+    guard last == meta.fileName, !last.contains(".."), !last.contains("/") else { return false }
+    guard meta.fileSize >= 0, meta.fileSize <= 50 * 1024 * 1024 * 1024 else { return false }
+    guard meta.sha256.count == 64 else { return false }
+    guard meta.totalChunks > 0, meta.totalChunks <= 10_000_000 else { return false }
+    guard meta.chunkSize > 0, meta.chunkSize <= 8 * 1024 * 1024 else { return false }
+    guard let senderId = meta.senderDeviceId, !senderId.isEmpty, senderId.count <= 128 else { return false }
+    guard let fp = meta.senderFingerprint, !fp.isEmpty, fp.count <= 128 else { return false }
+    guard TrustedDevicesStore.matches(senderId, fingerprint: fp),
+          let sharedSecret = TrustedDevicesStore.sharedSecret(for: senderId)
     else { return false }
     return verifyFileMetaAuthentication(meta, sharedSecret: sharedSecret)
         && fileMetadataReplayGuard.accept(meta)

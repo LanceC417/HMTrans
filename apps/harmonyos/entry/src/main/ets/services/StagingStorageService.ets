@@ -22,6 +22,10 @@ export class StagingStorageService {
   removeRecursively(path: string): void {
     try {
       const stat = fs.statSync(path)
+      if (stat.isSymbolicLink()) {
+        fs.unlinkSync(path)
+        return
+      }
       if (!stat.isDirectory()) {
         fs.unlinkSync(path)
         return

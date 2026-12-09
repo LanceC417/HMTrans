@@ -42,11 +42,11 @@ export struct PadSettingsPage {
         Divider().color($r('app.color.divider'))
         this.ActionRow('诊断信息', '不包含文件内容、完整路径或局域网地址', '复制', this.onCopyDiagnostics)
         Divider().color($r('app.color.divider'))
-        this.NavigationRow('局域网体检', '检查 Wi-Fi 频段、信号与发现报文收发', this.onOpenNetworkDiagnosis)
-        Divider().color($r('app.color.divider'))
         this.ActionRow('接收目录', this.receiveDirectoryLabel(), '检查', this.onCheckDownload)
         Divider().color($r('app.color.divider'))
         this.ActionRow('临时传输空间', '应用私有 · 未完成任务可恢复', '清除', this.onClearStaging)
+        Divider().color($r('app.color.divider'))
+        this.NavigationRow('局域网体检', '检查 Wi-Fi 频段、信号与发现报文收发', this.onOpenNetworkDiagnosis)
         Divider().color($r('app.color.divider'))
         this.NavigationRow('网络服务',
           `UDP ${this.udpPort} · 传输 TCP ${this.tcpPort} · 投屏 TCP ${this.castPort} · ` +

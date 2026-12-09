@@ -44,6 +44,7 @@ export interface PadNetworkStateHost {
   trustedDeviceIds: Array<string>
   /** 正在主动回连的已配对设备。只影响卡片文案，不影响配对关系。 */
   reconnectingDeviceIds: Array<string>
+  watchReachableDeviceIds: Array<string>
   currentTransfers: Array<TransferListItem>
   pairingCode: string
   pairingSeconds: number

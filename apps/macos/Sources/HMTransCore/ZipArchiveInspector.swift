@@ -111,13 +111,32 @@ enum ZipArchiveInspector {
         return ZipArchiveSummary(entryCount: count, compressedSize: totalCompressed, expandedSize: totalExpanded)
     }
 
-    private static func validateEntryName(_ rawName: String) throws {
+    static func validateEntryName(_ rawName: String) throws {
+        guard !rawName.isEmpty else {
+            throw HMTransError.protocolError("文件夹压缩包包含不安全路径")
+        }
+        guard !rawName.utf8.contains(0) else {
+            throw HMTransError.protocolError("文件夹压缩包包含不安全路径")
+        }
+        guard rawName.utf8.count <= 4096 else {
+            throw HMTransError.protocolError("文件夹压缩包条目路径过长")
+        }
         let entry = rawName.replacingOccurrences(of: "\\", with: "/")
-        let components = entry.split(separator: "/", omittingEmptySubsequences: false)
+        guard !entry.hasPrefix("/") else {
+            throw HMTransError.protocolError("文件夹压缩包包含不安全路径")
+        }
         let hasDrivePrefix = entry.count >= 3
             && entry[entry.index(entry.startIndex, offsetBy: 1)] == ":"
             && entry[entry.index(entry.startIndex, offsetBy: 2)] == "/"
-        if entry.hasPrefix("/") || hasDrivePrefix || components.contains("..") {
+        guard !hasDrivePrefix else {
+            throw HMTransError.protocolError("文件夹压缩包包含不安全路径")
+        }
+        let normalized = entry.hasSuffix("/") ? String(entry.dropLast()) : entry
+        guard !normalized.isEmpty else {
+            throw HMTransError.protocolError("文件夹压缩包包含不安全路径")
+        }
+        let components = normalized.split(separator: "/", omittingEmptySubsequences: false)
+        if components.contains("..") || components.contains(".") || components.contains("") {
             throw HMTransError.protocolError("文件夹压缩包包含不安全路径")
         }
     }

@@ -38,6 +38,37 @@ export interface TransferListItemOptions {
   sourceFileCount?: number
 }
 
+const MAX_ID_LENGTH: number = 128
+const MAX_FILE_NAME_LENGTH: number = 255
+const MAX_PEER_NAME_LENGTH: number = 128
+const MAX_DETAIL_LENGTH: number = 512
+const MAX_PATH_LENGTH: number = 1024
+const MAX_FILE_SIZE: number = 1099511627776 // 1TB 防御上限
+const MAX_SOURCE_FILE_COUNT: number = 100000
+
+function clampInt(value: number | undefined, min: number, max: number, fallback: number): number {
+  if (value === undefined || value === null || !Number.isFinite(value) || !Number.isInteger(value)) return fallback
+  if (value < min) return min
+  if (value > max) return max
+  return value
+}
+
+function sanitizeString(value: string | undefined, maxLen: number, fallback: string): string {
+  if (typeof value !== 'string') return fallback
+  const trimmed = value.trim()
+  if (trimmed.length === 0) return fallback
+  if (trimmed.length > maxLen) return trimmed.substring(0, maxLen)
+  return trimmed
+}
+
+function sanitizeOptionalPath(value: string | undefined): string | undefined {
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'string') return undefined
+  if (value.length === 0) return undefined
+  if (value.length > MAX_PATH_LENGTH) return value.substring(0, MAX_PATH_LENGTH)
+  return value
+}
+
 @ObservedV2
 export class TransferListItem {
   @Trace id: string
@@ -62,26 +93,28 @@ export class TransferListItem {
   @Trace sourceFileCount: number
 
   constructor(options: TransferListItemOptions) {
-    this.id = options.id
-    this.fileName = options.fileName
-    this.peerName = options.peerName
+    this.id = sanitizeString(options.id, MAX_ID_LENGTH, `recovered-${Date.now()}`)
+    this.fileName = sanitizeString(options.fileName, MAX_FILE_NAME_LENGTH, '未知文件')
+    this.peerName = sanitizeString(options.peerName, MAX_PEER_NAME_LENGTH, '未知设备')
     this.direction = options.direction
-    this.progress = options.progress
-    this.detail = options.detail
+    this.progress = Number.isFinite(options.progress) ? Math.min(100, Math.max(0, Math.round(options.progress))) : 0
+    this.detail = sanitizeString(options.detail, MAX_DETAIL_LENGTH, '')
     this.state = options.state
-    this.timeText = options.timeText
-    this.startedAt = options.startedAt
-    this.fileSize = options.fileSize
-    this.fileType = options.fileType
-    this.localPath = options.localPath
-    this.stagingPath = options.stagingPath
-    this.deviceId = options.deviceId ?? ''
-    this.groupId = options.groupId ?? options.id
-    this.errorCode = options.errorCode
-    this.confirmedOffset = options.confirmedOffset ?? 0
-    this.updatedAt = options.updatedAt ?? Date.now()
-    this.sourceSize = options.sourceSize ?? options.fileSize
-    this.sourceFileCount = options.sourceFileCount ?? 1
+    this.timeText = sanitizeString(options.timeText, 32, '')
+    this.startedAt = clampInt(options.startedAt, 0, Number.MAX_SAFE_INTEGER, Date.now())
+    this.fileSize = clampInt(options.fileSize, 0, MAX_FILE_SIZE, 0)
+    this.fileType = sanitizeString(options.fileType, 32, '文件')
+    this.localPath = sanitizeOptionalPath(options.localPath)
+    this.stagingPath = sanitizeOptionalPath(options.stagingPath)
+    const rawDeviceId: string | undefined = options.deviceId
+    this.deviceId = typeof rawDeviceId === 'string' && rawDeviceId.length <= MAX_ID_LENGTH ? rawDeviceId : ''
+    const rawGroupId: string | undefined = options.groupId ?? options.id
+    this.groupId = sanitizeString(rawGroupId, MAX_ID_LENGTH, this.id)
+    this.errorCode = options.errorCode !== undefined && typeof options.errorCode === 'string' && options.errorCode.length <= 64 ? options.errorCode : undefined
+    this.confirmedOffset = clampInt(options.confirmedOffset ?? 0, 0, this.fileSize, 0)
+    this.updatedAt = clampInt(options.updatedAt ?? Date.now(), 0, Number.MAX_SAFE_INTEGER, Date.now())
+    this.sourceSize = clampInt(options.sourceSize ?? options.fileSize, 0, MAX_FILE_SIZE, this.fileSize)
+    this.sourceFileCount = clampInt(options.sourceFileCount ?? 1, 1, MAX_SOURCE_FILE_COUNT, 1)
   }
 
   copyWith(progress: number, detail: string, state: TransferState, timeText: string): TransferListItem {

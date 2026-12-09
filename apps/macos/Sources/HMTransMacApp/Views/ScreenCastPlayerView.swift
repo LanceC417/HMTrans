@@ -2,54 +2,80 @@ import AppKit
 import AVFoundation
 import SwiftUI
 
-struct ScreenCastPlayerView: View {
+private struct ScreenCastPlayerView: View {
     let session: ScreenCastSessionModel
-    let isPictureInPicture: Bool
-    let togglePictureInPicture: () -> Void
-    let toggleFullScreen: () -> Void
-    let stop: () -> Void
 
     var body: some View {
-        ZStack {
-            Color.black
+        GeometryReader { proxy in
+            let size = ScreenCastWindowGeometry.videoSize(
+                constrainedTo: proxy.size, ratio: session.sourceAspectRatio
+            )
+            // The video hit area contains only the decoded picture. Controls live
+            // in window chrome, leaving this geometry ready for future input mapping.
             ScreenCastLayerView(displayLayer: session.renderer.displayLayer)
-            VStack {
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(session.deviceName)
-                            .font(.system(size: isPictureInPicture ? 11 : 13, weight: .semibold))
-                        if !isPictureInPicture {
-                            Text("\(session.sourceWidth) × \(session.sourceHeight) · \(session.frameRate) fps · \(formatBitrate(session.bitrate))")
-                                .font(.system(size: 9))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    Spacer()
-                    Button(action: togglePictureInPicture) {
-                        Image(systemName: isPictureInPicture ? "rectangle.inset.filled" : "pip")
-                    }
-                    .help(isPictureInPicture ? "返回普通窗口" : "画中画")
-                    Button(action: toggleFullScreen) { Image(systemName: "arrow.up.left.and.arrow.down.right") }
-                        .help("全屏")
-                    Button(role: .destructive, action: stop) { Image(systemName: "stop.fill") }
-                        .help("只停止这台 Pad 的投屏")
-                }
-                .buttonStyle(.borderless)
-                .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(.black.opacity(0.58), in: RoundedRectangle(cornerRadius: 11))
-                .padding(10)
-                Spacer()
-            }
+                .frame(width: size.width, height: size.height)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .ignoresSafeArea()
+        .background(.black)
+    }
+}
+
+@MainActor
+final class ScreenCastTitlebarControls: NSTitlebarAccessoryViewController {
+    private let togglePinned: () -> Void
+    private let stop: () -> Void
+    private let pinButton = NSButton()
+
+    init(togglePinned: @escaping () -> Void, stop: @escaping () -> Void) {
+        self.togglePinned = togglePinned
+        self.stop = stop
+        super.init(nibName: nil, bundle: nil)
+        layoutAttribute = .right
+
+        let stopButton = NSButton()
+        configure(pinButton, symbol: "pin", label: "置顶", action: #selector(togglePinAction))
+        configure(stopButton, symbol: "stop.fill", label: "停止投屏", action: #selector(stopAction))
+        let stack = NSStackView(views: [pinButton, stopButton])
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 2
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 65, height: 24))
+        container.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -5),
+            stack.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+        ])
+        view = container
     }
 
-    private func formatBitrate(_ value: Int) -> String {
-        guard value > 0 else { return "0 Mbps" }
-        return String(format: "%.1f Mbps", Double(value) / 1_000_000)
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    func updatePinned(_ pinned: Bool) {
+        let label = pinned ? "取消置顶" : "置顶"
+        pinButton.image = NSImage(systemSymbolName: pinned ? "pin.fill" : "pin", accessibilityDescription: label)
+        pinButton.contentTintColor = pinned ? .controlAccentColor : .labelColor
+        pinButton.toolTip = label
+        pinButton.setAccessibilityLabel(label)
     }
+
+    private func configure(_ button: NSButton, symbol: String, label: String, action: Selector) {
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
+        button.imagePosition = .imageOnly
+        button.bezelStyle = .accessoryBarAction
+        button.isBordered = false
+        button.contentTintColor = .labelColor
+        button.toolTip = label
+        button.setAccessibilityLabel(label)
+        button.target = self
+        button.action = action
+        button.widthAnchor.constraint(equalToConstant: 27).isActive = true
+        button.heightAnchor.constraint(equalToConstant: 22).isActive = true
+    }
+
+    @objc private func togglePinAction() { togglePinned() }
+    @objc private func stopAction() { stop() }
 }
 
 private struct ScreenCastLayerView: NSViewRepresentable {
@@ -96,13 +122,12 @@ enum ScreenCastWindowRegistry {
 
     static func show(
         session: ScreenCastSessionModel,
-        pictureInPicture: Bool,
         stop: @escaping () -> Void
     ) {
         if controllers[session.id] == nil {
             controllers[session.id] = ScreenCastWindowController(session: session, stop: stop)
         }
-        controllers[session.id]?.show(pictureInPicture: pictureInPicture)
+        controllers[session.id]?.show()
     }
 
     static func updateAspectRatio(sessionID: String, ratio: CGFloat) {
@@ -119,52 +144,151 @@ enum ScreenCastWindowRegistry {
     }
 }
 
-@MainActor
-private final class ScreenCastWindowController: NSObject, NSWindowDelegate {
-    private let session: ScreenCastSessionModel
-    private let stop: () -> Void
-    private let window: NSWindow
-    private var pictureInPicture = false
-    private var snapWorkItem: DispatchWorkItem?
-
-    private var pictureInPictureFrameKey: String {
-        "screenCastPictureInPictureFrame.\(session.deviceID)"
+/// Fit source-shaped content inside the current screen rather than reusing one fixed rectangle.
+enum ScreenCastWindowGeometry {
+    static func usableRatio(_ ratio: CGFloat) -> CGFloat {
+        guard ratio.isFinite, ratio >= 0.25, ratio <= 4 else { return 16.0 / 9.0 }
+        return ratio
     }
 
+    static func videoSize(constrainedTo bounds: NSSize, ratio: CGFloat) -> NSSize {
+        let ratio = usableRatio(ratio)
+        let height = max(0, min(bounds.height, bounds.width / ratio))
+        return NSSize(width: height * ratio, height: height)
+    }
+
+    static func preferredContentSize(visibleFrame: NSRect, ratio: CGFloat, titleHeight: CGFloat) -> NSSize {
+        videoSize(constrainedTo: NSSize(
+            width: max(1, visibleFrame.width * 0.78),
+            height: max(1, visibleFrame.height * 0.8 - titleHeight)
+        ), ratio: ratio)
+    }
+
+    static func lockedContentSize(
+        proposed: NSSize, current: NSSize, available: NSSize, ratio: CGFloat
+    ) -> NSSize {
+        let ratio = usableRatio(ratio)
+        let maximum = videoSize(constrainedTo: available, ratio: ratio).height
+        // Make room for both native window buttons and the three trailing controls
+        // where the screen permits, without compromising the video aspect ratio.
+        let minimum = min(max(180, 210 / ratio), maximum)
+        let dw = proposed.width - current.width
+        let dh = proposed.height - current.height
+        // Use the dominant edge for horizontal/vertical drags, after converting
+        // to equal units; corners therefore remain stable on either orientation.
+        let requested = abs(dw / ratio) > abs(dh) ? proposed.width / ratio : proposed.height
+        let height = min(maximum, max(minimum, requested))
+        return NSSize(width: height * ratio, height: height)
+    }
+
+    static func centeredFrame(size: NSSize, within visibleFrame: NSRect, around center: NSPoint) -> NSRect {
+        let x = min(max(visibleFrame.minX, center.x - size.width / 2), max(visibleFrame.minX, visibleFrame.maxX - size.width))
+        let y = min(max(visibleFrame.minY, center.y - size.height / 2), max(visibleFrame.minY, visibleFrame.maxY - size.height))
+        return NSRect(origin: NSPoint(x: x, y: y), size: size)
+    }
+}
+
+@MainActor
+enum ScreenCastWindowLevel {
+    static func setPinned(_ pinned: Bool, on window: NSWindow) {
+        window.level = pinned ? .floating : .normal
+    }
+}
+
+@MainActor
+private final class ScreenCastWindowController: NSObject, NSWindowDelegate {
+    private let stop: () -> Void
+    private let window: NSWindow
+    private var titlebarControls: ScreenCastTitlebarControls?
+    private var isPinned = false
+    private var currentRatio: CGFloat
+    private var isFullScreenTransition = false
+    private var needsWindowedRefit = false
+
     init(session: ScreenCastSessionModel, stop: @escaping () -> Void) {
-        self.session = session
         self.stop = stop
+        currentRatio = ScreenCastWindowGeometry.usableRatio(session.sourceAspectRatio)
+        let style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
+        let visible = (NSApp.keyWindow?.screen ?? NSScreen.main)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let titleHeight = NSWindow.frameRect(forContentRect: .zero, styleMask: style).height
+        let size = ScreenCastWindowGeometry.preferredContentSize(
+            visibleFrame: visible, ratio: currentRatio, titleHeight: titleHeight
+        )
         window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 960, height: 600),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: style,
             backing: .buffered,
             defer: false
         )
         super.init()
         window.delegate = self
-        window.title = "HM互传投屏 · \(session.deviceName)"
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.backgroundColor = .black
+        window.title = session.deviceName
+        window.titleVisibility = .visible
         window.isReleasedWhenClosed = false
-        window.minSize = NSSize(width: 360, height: 240)
-        updateContent()
-        updateAspectRatio(session.sourceAspectRatio)
+        window.collectionBehavior.insert(.fullScreenPrimary)
+        window.contentViewController = NSHostingController(rootView: ScreenCastPlayerView(session: session))
+        let controls = ScreenCastTitlebarControls(
+            togglePinned: { [weak self] in self?.togglePinned() },
+            stop: stop
+        )
+        window.addTitlebarAccessoryViewController(controls)
+        titlebarControls = controls
+        let frameSize = window.frameRect(forContentRect: NSRect(origin: .zero, size: size)).size
+        window.setFrame(ScreenCastWindowGeometry.centeredFrame(
+            size: frameSize, within: visible, around: NSPoint(x: visible.midX, y: visible.midY)
+        ), display: false)
     }
 
-    func show(pictureInPicture: Bool) {
-        setPictureInPicture(pictureInPicture)
+    func show() {
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
     func updateAspectRatio(_ ratio: CGFloat) {
-        guard ratio.isFinite, ratio > 0 else { return }
-        window.contentAspectRatio = NSSize(width: ratio, height: 1)
+        let ratio = ScreenCastWindowGeometry.usableRatio(ratio)
+        guard abs(currentRatio - ratio) > 0.001 else { return }
+        currentRatio = ratio
+        if isFullScreenTransition || window.styleMask.contains(.fullScreen) {
+            needsWindowedRefit = true
+            return
+        }
+        refitWindowedFrame()
+    }
+
+    private func refitWindowedFrame() {
+        guard let visible = (window.screen ?? NSScreen.main)?.visibleFrame else { return }
+        let frame = window.frame
+        let oldContent = window.contentRect(forFrameRect: frame).size
+        let titleHeight = window.frameRect(forContentRect: .zero).height
+        // Preserve the user's approximate zoom (video height), changing only the
+        // dimensions required by the new stream ratio and the active screen bounds.
+        let size = ScreenCastWindowGeometry.lockedContentSize(
+            proposed: oldContent, current: oldContent,
+            available: NSSize(width: visible.width, height: max(0, visible.height - titleHeight)),
+            ratio: currentRatio
+        )
+        let frameSize = window.frameRect(forContentRect: NSRect(origin: .zero, size: size)).size
+        window.setFrame(ScreenCastWindowGeometry.centeredFrame(
+            size: frameSize, within: visible, around: NSPoint(x: frame.midX, y: frame.midY)
+        ), display: true)
+    }
+
+    func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+        guard !isFullScreenTransition, !sender.styleMask.contains(.fullScreen),
+              let visible = (sender.screen ?? NSScreen.main)?.visibleFrame else { return frameSize }
+        let proposed = sender.contentRect(forFrameRect: NSRect(origin: .zero, size: frameSize)).size
+        let current = sender.contentRect(forFrameRect: sender.frame).size
+        let titleHeight = sender.frameRect(forContentRect: .zero).height
+        let adjusted = ScreenCastWindowGeometry.lockedContentSize(
+            proposed: proposed, current: current,
+            available: NSSize(width: visible.width, height: max(0, visible.height - titleHeight)),
+            ratio: currentRatio
+        )
+        return sender.frameRect(forContentRect: NSRect(origin: .zero, size: adjusted)).size
     }
 
     func closeWithoutStopping() {
-        snapWorkItem?.cancel()
         window.orderOut(nil)
     }
 
@@ -173,74 +297,41 @@ private final class ScreenCastWindowController: NSObject, NSWindowDelegate {
         return false
     }
 
-    func windowDidMove(_ notification: Notification) {
-        guard pictureInPicture else { return }
-        snapWorkItem?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.snapToNearestCorner() }
-        snapWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: work)
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        isFullScreenTransition = true
     }
 
-    private func updateContent() {
-        window.contentViewController = NSHostingController(rootView: ScreenCastPlayerView(
-            session: session,
-            isPictureInPicture: pictureInPicture,
-            togglePictureInPicture: { [weak self] in
-                guard let self else { return }
-                self.setPictureInPicture(!self.pictureInPicture)
-            },
-            toggleFullScreen: { [weak self] in self?.toggleFullScreen() },
-            stop: stop
-        ))
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        finishFullScreenTransition()
     }
 
-    private func setPictureInPicture(_ enabled: Bool) {
-        guard pictureInPicture != enabled || window.contentViewController == nil else { return }
-        pictureInPicture = enabled
-        if enabled {
-            window.level = .floating
-            window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-            if let saved = UserDefaults.standard.string(forKey: pictureInPictureFrameKey) {
-                window.setFrame(NSRectFromString(saved), display: true)
-            } else {
-                let width: CGFloat = 420
-                window.setContentSize(NSSize(width: width, height: width / session.sourceAspectRatio))
-                snapToNearestCorner(force: true)
-            }
-        } else {
-            UserDefaults.standard.set(NSStringFromRect(window.frame), forKey: pictureInPictureFrameKey)
-            window.level = .normal
-            window.collectionBehavior = [.managed, .fullScreenPrimary]
-            window.setContentSize(NSSize(width: 960, height: 960 / session.sourceAspectRatio))
-            window.center()
-        }
-        updateContent()
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        finishFullScreenTransition()
     }
 
-    private func toggleFullScreen() {
-        if pictureInPicture { setPictureInPicture(false) }
-        window.toggleFullScreen(nil)
+    func windowWillExitFullScreen(_ notification: Notification) {
+        isFullScreenTransition = true
     }
 
-    private func snapToNearestCorner(force: Bool = false) {
-        guard pictureInPicture, let screen = window.screen ?? NSScreen.screens.first else { return }
-        let visible = screen.visibleFrame
-        let margin: CGFloat = 18
-        let corners = [
-            NSPoint(x: visible.minX + margin, y: visible.minY + margin),
-            NSPoint(x: visible.maxX - window.frame.width - margin, y: visible.minY + margin),
-            NSPoint(x: visible.minX + margin, y: visible.maxY - window.frame.height - margin),
-            NSPoint(x: visible.maxX - window.frame.width - margin, y: visible.maxY - window.frame.height - margin),
-        ]
-        let origin = window.frame.origin
-        guard let nearest = corners.min(by: { distance($0, origin) < distance($1, origin) }) else { return }
-        if force || distance(nearest, origin) < 110 {
-            window.setFrameOrigin(nearest)
-            UserDefaults.standard.set(NSStringFromRect(window.frame), forKey: pictureInPictureFrameKey)
+    func windowDidExitFullScreen(_ notification: Notification) {
+        finishFullScreenTransition()
+    }
+
+    func windowDidFailToExitFullScreen(_ window: NSWindow) {
+        finishFullScreenTransition()
+    }
+
+    private func finishFullScreenTransition() {
+        isFullScreenTransition = false
+        if !window.styleMask.contains(.fullScreen) && needsWindowedRefit {
+            needsWindowedRefit = false
+            refitWindowedFrame()
         }
     }
 
-    private func distance(_ lhs: NSPoint, _ rhs: NSPoint) -> CGFloat {
-        hypot(lhs.x - rhs.x, lhs.y - rhs.y)
+    private func togglePinned() {
+        isPinned.toggle()
+        ScreenCastWindowLevel.setPinned(isPinned, on: window)
+        titlebarControls?.updatePinned(isPinned)
     }
 }

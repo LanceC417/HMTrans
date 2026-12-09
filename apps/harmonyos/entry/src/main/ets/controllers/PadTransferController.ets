@@ -50,6 +50,7 @@ export interface PadTransferHost {
    * 声明为可选方法：测试替身等轻量 Host 不必关心后台任务；页面实现后即可生效。
    */
   syncBackgroundTransferState?: (force?: boolean) => void
+  markManualLiveViewTransfer?: (id: string) => void
   resumeWaitingTransfers(device: DeviceInfo): void
   scheduleWaitingTransferRetry(id: string): void
   confirmCancellation(title: string, message: string): Promise<number>
@@ -114,7 +115,7 @@ export class PadTransferController {
     const targets = this.currentSendTargets()
     try {
       const documentPicker = this.createDocumentPicker(this.host.abilityContext())
-      const options: picker.DocumentSelectOptions = { maxSelectNumber: 50 }
+      const options: picker.DocumentSelectOptions = {}
       if (canIUse('SystemCapability.FileManagement.UserFileService.FolderSelection')) {
         options.selectMode = picker.DocumentSelectMode.MIXED
       }
@@ -145,7 +146,7 @@ export class PadTransferController {
       deviceName: this.host.localDeviceName(),
       fingerprint: this.host.identityFingerprint,
       sharedSecrets: this.host.trustedSharedSecrets,
-    }, this.outgoingCallbacks())
+    }, this.outgoingCallbacks(true))
   }
 
   private currentSendTargets(): Array<DeviceInfo> {
@@ -430,13 +431,14 @@ export class PadTransferController {
     return `${formatBytes(current)} / ${formatBytes(total)} · ${formatBytes(speed)}/s`
   }
 
-  private outgoingCallbacks(): OutgoingTransferCallbacks {
+  private outgoingCallbacks(userInitiated: boolean = false): OutgoingTransferCallbacks {
     return {
       onStatus: (value: string) => {
         this.host.statusText = value
         this.refreshOutgoingUi()
       },
       onBegin: (options: TransferListItemOptions, deviceId: string) => {
+        if (userInitiated) this.host.markManualLiveViewTransfer?.(options.id)
         this.host.activeTransferDeviceIds.set(options.id, deviceId)
         const existing = this.host.currentTransfers.find((item: TransferListItem) => item.id === options.id)
         if (existing) {

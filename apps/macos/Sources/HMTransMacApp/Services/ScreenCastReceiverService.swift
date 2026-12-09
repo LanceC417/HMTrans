@@ -112,10 +112,14 @@ final class ScreenCastReceiverService: @unchecked Sendable {
               hello.codec == "h264-annexb" else {
             return .rejected("投屏协议或编码格式不兼容")
         }
-        guard !hello.deviceId.isEmpty,
-              !hello.identityFingerprint.isEmpty,
-              !hello.sessionId.isEmpty,
-              !hello.connectionId.isEmpty,
+        // Defensive length bounds: peer controls these strings; without limits a single
+        // 10 MB JSON string could exhaust memory before TrustedDevicesStore lookup.
+        guard !hello.deviceId.isEmpty, hello.deviceId.count <= 128,
+              !hello.identityFingerprint.isEmpty, hello.identityFingerprint.count <= 128,
+              !hello.sessionId.isEmpty, hello.sessionId.count <= 128,
+              !hello.connectionId.isEmpty, hello.connectionId.count <= 128,
+              hello.deviceId.utf8.count <= 256, hello.identityFingerprint.utf8.count <= 256,
+              hello.sessionId.utf8.count <= 256, hello.connectionId.utf8.count <= 256,
               (1...4096).contains(hello.width),
               (1...4096).contains(hello.height),
               (1...60).contains(hello.frameRate) else {
@@ -168,9 +172,11 @@ final class ScreenCastReceiverService: @unchecked Sendable {
         queue.sync {
             guard hello.app == "HMTrans",
                   hello.protocol == screenCastProtocolVersion,
-                  !hello.deviceId.isEmpty,
-                  !hello.identityFingerprint.isEmpty,
-                  !hello.sessionId.isEmpty,
+                  !hello.deviceId.isEmpty, hello.deviceId.count <= 128,
+                  !hello.identityFingerprint.isEmpty, hello.identityFingerprint.count <= 128,
+                  !hello.sessionId.isEmpty, hello.sessionId.count <= 128,
+                  hello.deviceId.utf8.count <= 256, hello.identityFingerprint.utf8.count <= 256,
+                  hello.sessionId.utf8.count <= 256,
                   (8 * 1_024 * 1_024...64 * 1_024 * 1_024).contains(hello.payloadBytes),
                   TrustedDevicesStore.matches(hello.deviceId, fingerprint: hello.identityFingerprint),
                   let secret = TrustedDevicesStore.sharedSecret(for: hello.deviceId), secret.count == 64 else {
@@ -425,8 +431,9 @@ private final class ScreenCastReceiverSession: @unchecked Sendable {
         switch packet.header.type {
         case .videoConfig:
             guard let hello else { throw ScreenCastProtocolError.invalidHeader }
+            guard payload.count <= 8 * 1024 else { throw ScreenCastProtocolError.payloadTooLarge }
             let config = try decodeScreenCastJSON(ScreenCastVideoConfig.self, from: payload)
-            guard config.codec == "h264-annexb",
+            guard config.codec == "h264-annexb", config.codec.count <= 32,
                   (1...4096).contains(config.width),
                   (1...4096).contains(config.height),
                   (1...60).contains(config.frameRate) else {
@@ -438,6 +445,7 @@ private final class ScreenCastReceiverSession: @unchecked Sendable {
             owner?.publishConfig(config, sessionID: hello.sessionId, from: self)
         case .videoFrame:
             guard let hello else { throw ScreenCastProtocolError.invalidHeader }
+            guard payload.count <= screenCastMediaPayloadLimit else { throw ScreenCastProtocolError.payloadTooLarge }
             owner?.publishFrame(
                 payload,
                 ptsUs: packet.header.presentationTimeUs,

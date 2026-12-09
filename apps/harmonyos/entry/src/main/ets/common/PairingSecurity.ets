@@ -8,6 +8,8 @@ import {
   PairingRequest,
   TreeEntryResult,
   UnpairRequest,
+  LinkWatchFrame,
+  linkWatchAuthenticationText,
   createPairingRequest,
   createUnpairRequest,
   fileMetaAuthenticationText,
@@ -202,6 +204,38 @@ export function verifyUnpairRequest(request: UnpairRequest, secretHex: string,
     Math.abs(now - request.issuedAt) > allowedClockSkewMs || !request.signature) return false
   const expected = authenticationCode(secretHex, 'unpair-control-auth-v1', unpairAuthenticationText(request))
   return secureHexEquals(request.signature, expected)
+}
+
+export function signLinkWatchFrame(type: 'link_watch' | 'link_watch_ack', requesterDeviceId: string,
+  targetDeviceId: string, requestId: string, issuedAt: number, secretHex: string): LinkWatchFrame {
+  const frame: LinkWatchFrame = { type, requesterDeviceId, targetDeviceId, requestId, issuedAt, signature: '' }
+  frame.signature = authenticationCode(secretHex, 'link-watch-v1', linkWatchAuthenticationText(frame))
+  return frame
+}
+
+export function createLinkWatchFrame(requesterDeviceId: string, targetDeviceId: string,
+  secretHex: string): LinkWatchFrame {
+  return signLinkWatchFrame('link_watch', requesterDeviceId, targetDeviceId,
+    util.generateRandomUUID(false).toLowerCase(), Date.now(), secretHex)
+}
+
+export function verifyLinkWatchFrame(frame: LinkWatchFrame, secretHex: string, now: number = Date.now()): boolean {
+  if (!frame || (frame.type !== 'link_watch' && frame.type !== 'link_watch_ack') ||
+    typeof frame.requesterDeviceId !== 'string' || frame.requesterDeviceId.length === 0 ||
+    frame.requesterDeviceId.length > 128 || typeof frame.targetDeviceId !== 'string' ||
+    frame.targetDeviceId.length === 0 || frame.targetDeviceId.length > 128 ||
+    typeof frame.requestId !== 'string' || frame.requestId.length === 0 || frame.requestId.length > 128 ||
+    typeof frame.signature !== 'string' || !/^[0-9a-f]{64}$/.test(frame.signature) ||
+    !/^[0-9a-f]{64}$/.test(secretHex) ||
+    !Number.isSafeInteger(frame.issuedAt) || Math.abs(now - frame.issuedAt) > 15000) return false
+  return secureHexEquals(frame.signature, authenticationCode(secretHex, 'link-watch-v1',
+    linkWatchAuthenticationText(frame)))
+}
+
+export function matchesLinkWatchAck(ack: LinkWatchFrame, request: LinkWatchFrame, secretHex: string): boolean {
+  return !!ack && ack.type === 'link_watch_ack' && ack.requestId === request.requestId &&
+    ack.issuedAt === request.issuedAt && ack.requesterDeviceId === request.requesterDeviceId &&
+    ack.targetDeviceId === request.targetDeviceId && verifyLinkWatchFrame(ack, secretHex, request.issuedAt)
 }
 
 function copyFileMeta(meta: FileMeta, authenticationVersion: number, authenticationId: string,

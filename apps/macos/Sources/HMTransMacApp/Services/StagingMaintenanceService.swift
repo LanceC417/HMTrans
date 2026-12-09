@@ -21,7 +21,9 @@ struct StagingMaintenanceService {
         .appendingPathComponent("Staging", isDirectory: true)
     }
 
-    private func pruneChildren(of directory: URL, activeTokens: [String], cutoff: Date) {
+    private func pruneChildren(of directory: URL, activeTokens: [String], cutoff: Date, depth: Int = 0) {
+        // Guard against symlink loops or artificially deep directories.
+        guard depth <= 12 else { return }
         guard let children = try? fileManager.contentsOfDirectory(
             at: directory,
             includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
@@ -29,11 +31,13 @@ struct StagingMaintenanceService {
         ) else { return }
 
         for child in children {
-            let path = child.path.lowercased()
-            if activeTokens.contains(where: path.contains) { continue }
+            // Only skip active transfers when the *file name* contains the token, not any substring of the full path.
+            // Using full path substring would keep unrelated files whose parent path happens to contain a UUID fragment.
+            let fileName = child.lastPathComponent.lowercased()
+            if activeTokens.contains(where: { fileName.contains($0) }) { continue }
             let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey])
             if values?.isDirectory == true {
-                pruneChildren(of: child, activeTokens: activeTokens, cutoff: cutoff)
+                pruneChildren(of: child, activeTokens: activeTokens, cutoff: cutoff, depth: depth + 1)
                 let isEmpty = (try? fileManager.contentsOfDirectory(atPath: child.path).isEmpty) == true
                 if isEmpty, (values?.contentModificationDate ?? .distantPast) < cutoff {
                     try? fileManager.removeItem(at: child)

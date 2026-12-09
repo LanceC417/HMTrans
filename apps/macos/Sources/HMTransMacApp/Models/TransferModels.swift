@@ -111,6 +111,8 @@ struct PersistedDevice: Identifiable, Equatable, Codable, Sendable {
     /// 已知地址列表，只用于网络切换后逐个探测以找回设备。
     /// 它是可选项以便旧版本落盘数据仍能解码，且绝不参与身份判断或去重。
     var addressHistory: [String]?
+    /// Only an authenticated ACK can set this; old device records decode it as nil.
+    var linkWatchVerified: Bool? = nil
 }
 
 struct PreparedSendFile {
@@ -158,9 +160,23 @@ func prepareSendFileForTransfer(_ url: URL, transferID: UUID) throws -> Prepared
         .appendingPathComponent("HMTrans/Staging/Outgoing", isDirectory: true)
         .appendingPathComponent(transferID.uuidString, isDirectory: true)
     try FileManager.default.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
-    let archiveURL = tempDirectory
-        .appendingPathComponent(url.deletingPathExtension().lastPathComponent)
-        .appendingPathExtension("zip")
+    let rawBase = url.deletingPathExtension().lastPathComponent
+    let sanitizedBase: String = {
+        let trimmed = rawBase.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "folder" }
+        let last = (trimmed as NSString).lastPathComponent
+        guard !last.isEmpty, last != ".", last != ".." else { return "folder" }
+        if last.unicodeScalars.contains(where: { $0.value == 0 }) { return "folder" }
+        var safe = last
+        if safe.count > 100 { safe = String(safe.prefix(100)) }
+        while safe.hasSuffix(".") { safe.removeLast() }
+        if safe.contains("..") { safe = safe.replacingOccurrences(of: "..", with: "_") }
+        safe = safe.replacingOccurrences(of: "/", with: "_")
+        return safe.isEmpty ? "folder" : safe
+    }()
+    // 拼接扩展名后仍可能出现 ".."（例如 "evil." + ".zip"），最终文件名再净化一次。
+    let archiveFileName = "\(sanitizedBase).zip".replacingOccurrences(of: "..", with: "_")
+    let archiveURL = tempDirectory.appendingPathComponent(archiveFileName, isDirectory: false)
 
     if !FileManager.default.fileExists(atPath: archiveURL.path) {
         let process = Process()
@@ -186,16 +202,24 @@ func prepareSendFileForTransfer(_ url: URL, transferID: UUID) throws -> Prepared
 
     var sourceSize: Int64 = 0
     var sourceFileCount = 0
+    let maxFileCount = 200_000
+    let maxTotalSize: Int64 = 50 * 1024 * 1024 * 1024
     if let enumerator = FileManager.default.enumerator(
         at: url,
         includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
         options: [.skipsHiddenFiles]
     ) {
         for case let child as URL in enumerator {
+            if sourceFileCount > maxFileCount { throw HMTransError.system("文件夹内文件数量过多（>\(maxFileCount)）") }
             let values = try? child.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
             if values?.isRegularFile == true {
                 sourceFileCount += 1
-                sourceSize += Int64(values?.fileSize ?? 0)
+                let add = Int64(values?.fileSize ?? 0)
+                if add > 0, sourceSize > maxTotalSize - add {
+                    throw HMTransError.system("文件夹总大小超过 50 GB 上限")
+                }
+                sourceSize += add
+                if sourceSize > maxTotalSize { throw HMTransError.system("文件夹总大小超过 50 GB 上限") }
             }
         }
     }

@@ -486,11 +486,13 @@ export class ArchiveService {
     }
   }
 
-  private safeFileName(name: string): string {
-    const sanitized = name.replace(/[\\/:*?"<>|]/g, '_').trim()
+  public safeFileName(name: string): string {
+    let sanitized = name.replace(/[\\/:*?\"<>|]/g, '_').trim()
+    sanitized = sanitized.replace(/[\x00-\x1F\x7F]/g, '_')
     if (sanitized.length === 0 || sanitized === '.' || sanitized === '..') {
       return `HMTrans-${Date.now()}`
     }
+    if (sanitized.length > 255) sanitized = sanitized.substring(0, 255)
     return sanitized
   }
 

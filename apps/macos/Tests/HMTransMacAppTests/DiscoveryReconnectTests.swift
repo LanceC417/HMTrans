@@ -108,6 +108,7 @@ func reconnectRebuildsMissingDiscovery() async throws {
     model.persistedDevices = [device]
     model.discovery = nil
 
+    model.linkWatchIncomingAt[device.id] = Date()
     model.reconnectPersistedDevice(device)
     model.stopDiscovery()
 
@@ -129,6 +130,7 @@ func reconnectRetriesAfterLostProbe() async throws {
     model.persistedDevices = [device]
     model.discovery = nil
 
+    model.linkWatchIncomingAt[device.id] = Date()
     model.reconnectPersistedDevice(device)
     let discovery = try #require(factory.created.first)
     for _ in 0..<100 where discovery.probes.count < 4 {
@@ -171,4 +173,22 @@ func stoppedDiscoveryCannotMergeStaleCallback() async throws {
     #expect(!staleTimestampWasInserted)
     #expect(model.nearbyDevices.isEmpty)
     #expect(model.deviceLastSeenAt[stale.deviceId] == nil)
+}
+
+@MainActor
+@Test("离线的已配对设备不启动手动重连，也不删除信任")
+func offlinePeerDoesNotTriggerReconnect() throws {
+    let factory = FakeDiscoveryFactory()
+    let (model, root) = try makeViewModel { _, _, _ in factory.make() }
+    defer { removeTestFiles(root) }
+    let (device, _) = makeTrustedDevice()
+    defer { removeTrustedDevice(device) }
+    model.receiverEnabled = false
+    model.discoveryEnabled = true
+    model.persistedDevices = [device]
+    #expect(!model.hasVerifiedPeerPresence(device.id))
+    model.reconnectPersistedDevice(device)
+    #expect(factory.created.isEmpty)
+    #expect(model.status.contains("已离线"))
+    #expect(TrustedDevicesStore.contains(device.id))
 }

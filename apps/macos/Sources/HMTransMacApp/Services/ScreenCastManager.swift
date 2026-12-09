@@ -161,11 +161,10 @@ final class ScreenCastManager {
         receiver.stopAllStreams()
     }
 
-    func showPlayer(sessionID: String, pictureInPicture: Bool = false) {
+    func showPlayer(sessionID: String) {
         guard let session = session(for: sessionID) else { return }
         ScreenCastWindowRegistry.show(
             session: session,
-            pictureInPicture: pictureInPicture,
             stop: { [weak self] in self?.stopCasting(sessionID: sessionID) }
         )
     }
@@ -191,7 +190,6 @@ final class ScreenCastManager {
                     self.updateOverallDetail()
                     ScreenCastWindowRegistry.show(
                         session: session,
-                        pictureInPicture: false,
                         stop: { [weak self] in self?.stopCasting(sessionID: sessionID) }
                     )
                     ScreenCastWindowRegistry.updateAspectRatio(

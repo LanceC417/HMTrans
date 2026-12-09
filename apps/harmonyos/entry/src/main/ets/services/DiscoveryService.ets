@@ -1,6 +1,6 @@
 import { socket } from '@kit.NetworkKit'
 import { arrayBufferToString } from '../common/Bytes'
-import { DISCOVERY_PORT, DeviceInfo, createDeviceInfo } from '../common/Protocol'
+import { DISCOVERY_PORT, DeviceInfo, LINK_WATCH_CAPABILITY, createDeviceInfo } from '../common/Protocol'
 import { errorText } from '../common/ErrorText'
 import { logFlow, logWarn } from '../common/TransferLog'
 
@@ -78,8 +78,9 @@ export class DiscoveryService {
 
     udp.on('message', (info: socket.SocketMessageInfo) => {
       try {
+        if (info.message.byteLength > 4 * 1024) return
         const device = JSON.parse(arrayBufferToString(info.message)) as DeviceInfo
-        if (device.app !== 'HMTrans' || device.deviceId === this.deviceId) {
+        if (!this.isValidDeviceInfo(device) || device.deviceId === this.deviceId) {
           return
         }
         this.receivedPackets += 1
@@ -126,7 +127,7 @@ export class DiscoveryService {
     const sendBeacon = async () => {
       const info = createDeviceInfo(
         deviceName, transferPort, this.deviceId, localIp, networkName, systemVersion, this.identityFingerprint,
-        undefined, screenCastPort, '0.3.0', ['send-h264'], ['tree-v1']
+        undefined, screenCastPort, '0.3.0', ['send-h264'], ['tree-v1', LINK_WATCH_CAPABILITY]
       )
       for (let index = 0; index < beaconTargets.length; index++) {
         try {
@@ -182,7 +183,7 @@ export class DiscoveryService {
     const info = createDeviceInfo(
       this.beaconDeviceName, this.beaconTransferPort, this.deviceId, this.beaconLocalIp,
       this.beaconNetworkName, this.beaconSystemVersion, this.identityFingerprint,
-      undefined, this.beaconScreenCastPort, '0.3.0', ['send-h264'], ['tree-v1']
+      undefined, this.beaconScreenCastPort, '0.3.0', ['send-h264'], ['tree-v1', LINK_WATCH_CAPABILITY]
     )
     try {
       await udp.send({
@@ -208,6 +209,30 @@ export class DiscoveryService {
       lastReceivedAt: this.lastReceivedAt,
       lastError: this.lastErrorText,
     }
+  }
+
+  public isValidDeviceInfo(device: DeviceInfo): boolean {
+    if (!device || device.app !== 'HMTrans' || !device.deviceId || device.deviceId.length === 0 || device.deviceId.length > 128) return false
+    if (!device.deviceName || device.deviceName.length === 0 || device.deviceName.length > 64) return false
+    if (/[\x00-\x1F\x7F]/.test(device.deviceName) || /[\x00-\x1F\x7F]/.test(device.deviceId)) return false
+    if (!device.ip || device.ip.length > 64) return false
+    if (typeof device.port !== 'number' || !Number.isInteger(device.port) || device.port <= 0 || device.port > 65535) return false
+    if (device.version !== undefined && device.version.length > 32) return false
+    if (device.transferCapabilities !== undefined) {
+      if (!Array.isArray(device.transferCapabilities) || device.transferCapabilities.length > 10) return false
+      for (let i = 0; i < device.transferCapabilities.length; i++) {
+        const cap = device.transferCapabilities[i]
+        if (typeof cap !== 'string' || cap.length === 0 || cap.length > 32 || /[\x00-\x1F\x7F]/.test(cap)) return false
+      }
+    }
+    if (device.addressHistory !== undefined) {
+      if (!Array.isArray(device.addressHistory) || device.addressHistory.length > 20) return false
+      for (let i = 0; i < device.addressHistory.length; i++) {
+        const addr = device.addressHistory[i]
+        if (typeof addr !== 'string' || addr.length === 0 || addr.length > 64) return false
+      }
+    }
+    return true
   }
 
   private uniqueTargets(targets: Array<string>): Array<string> {
@@ -244,7 +269,7 @@ export class DiscoveryService {
     this.directedReplyAt.set(deviceId, now)
     const info = createDeviceInfo(
       deviceName, transferPort, this.deviceId, localIp, networkName, systemVersion, this.identityFingerprint, deviceId,
-      screenCastPort, '0.3.0', ['send-h264'], ['tree-v1']
+      screenCastPort, '0.3.0', ['send-h264'], ['tree-v1', LINK_WATCH_CAPABILITY]
     )
     udp.send({
       data: JSON.stringify(info),

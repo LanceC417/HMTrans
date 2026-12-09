@@ -59,6 +59,7 @@ export default class EntryAbility extends UIAbility {
   onForeground(): void {
     // 回到前台：立即归还短时任务（配额按后台时间计算），恢复正常的系统冻结策略；
     // 通知授权只刷新状态，不重复弹框（用户拒绝后系统也不会再弹）。
+    AppStorage.setOrCreate<boolean>('hmtransLiveViewForeground', true)
     this.cancelSuspendDelay('foreground')
     this.refreshNotificationPermission()
   }
@@ -73,11 +74,13 @@ export default class EntryAbility extends UIAbility {
    * - 任何异常只记录日志，不能影响应用正常切后台。
    */
   onBackground(): void {
+    AppStorage.setOrCreate<boolean>('hmtransLiveViewForeground', false)
     this.requestSuspendDelay()
   }
 
   onDestroy(): void {
     // 进程退出前归还短时任务，避免超时未取消被系统管控、占用当天配额。
+    AppStorage.setOrCreate<boolean>('hmtransLiveViewForeground', false)
     this.cancelSuspendDelay('destroy')
   }
 
@@ -129,8 +132,10 @@ export default class EntryAbility extends UIAbility {
   /** 将通知操作按钮桥接到已经运行的 ArkUI 页面。 */
   private dispatchTransferAction(want: Want): void {
     const action = want.parameters?.['hmtransAction']
-    if (typeof action === 'string' && action.length > 0) {
-      this.context.eventHub.emit('hmtransTransferAction', action)
-    }
+    if (typeof action !== 'string' || action.length === 0 || action.length > 64) return
+    // 仅允许已知的通知动作，避免超长或注入字符串进入事件总线。
+    if (!/^[a-zA-Z0-9_\-:]+$/.test(action)) return
+    if (action === 'open_transfers') AppStorage.setOrCreate<boolean>('hmtransOpenTransfersPending', true)
+    this.context.eventHub.emit('hmtransTransferAction', action)
   }
 }

@@ -8,10 +8,9 @@ APP_DIR="$MAC_DIR/build/HMTrans.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
-GIT_TAG_VERSION="$(git -C "$ROOT_DIR" describe --tags --exact-match 2>/dev/null | sed 's/^v//' || true)"
-GIT_COMMIT_COUNT="$(git -C "$ROOT_DIR" rev-list --count HEAD 2>/dev/null || true)"
-VERSION="${HMT_VERSION:-${GIT_TAG_VERSION:-0.3.4}}"
-BUILD_NUMBER="${HMT_BUILD_NUMBER:-${GIT_COMMIT_COUNT:-2}}"
+# 构建号跟随候选版，不随 Git 提交数变化；发布流水线仍可显式覆盖。
+VERSION="${HMT_VERSION:-0.3.5}"
+BUILD_NUMBER="${HMT_BUILD_NUMBER:-19}"
 
 if [ -z "${DEVELOPER_DIR:-}" ]; then
   if [ -d "/Applications/Xcode-beta.app/Contents/Developer" ]; then

@@ -1,5 +1,7 @@
+import { DialogActionButton } from './AppOverlays'
 import { uniformTypeDescriptor } from '@kit.ArkData'
 import { DeviceInfo } from '../common/Protocol'
+import { PopupPanelSurface, popupBodyHeight, popupScrimColor } from '../common/PopupMaterial'
 
 // 超过这个数量就不再逐台画满宽卡片：十几台设备排下去会把附近设备区撑得很长，
 // 把下方发送区挤出屏幕。改为图标网格后单台设备只占约 66vp，一屏能放两三倍数量。
@@ -17,12 +19,12 @@ export struct PadConnectionPage {
   @Param pairingSeconds: number = 180
   @Param connectedDevices: Array<DeviceInfo> = []
   @Param offlineDevices: Array<DeviceInfo> = []
+  @Param watchReachableDeviceIds: Array<string> = []
+  @Param onReconnectDevice: (device: DeviceInfo) => void = (_device: DeviceInfo) => {}
   @Param unpairedDevices: Array<DeviceInfo> = []
-  @Param reconnectingDeviceIds: Array<string> = []
   @Param selectedDeviceIds: Array<string> = []
   @Param onRegenerateCode: () => void = () => {}
   @Param onPairDevice: (device: DeviceInfo) => void = (_device: DeviceInfo) => {}
-  @Param onReconnectDevice: (device: DeviceInfo) => void = (_device: DeviceInfo) => {}
   @Param onToggleTarget: (device: DeviceInfo) => void = (_device: DeviceInfo) => {}
   @Param onForgetDevice: (device: DeviceInfo) => void = (_device: DeviceInfo) => {}
   @Param castState: string = 'idle'
@@ -37,9 +39,10 @@ export struct PadConnectionPage {
 
   // 设备数量超过阈值时改用图标网格，点击图标才展开的详情弹层状态，纯本地 UI 状态，
   // 不需要上溯给 Index 页面管理。
+  private popupSurface: PopupPanelSurface = new PopupPanelSurface()
+  @Local detailWindowHeight: number = 0
   @Local showDeviceDetail: boolean = false
   @Local detailDevice: DeviceInfo | undefined = undefined
-  @Local detailDeviceState: string = 'alive'
 
   build() {
     Column({ space: this.compactLayout ? 14 : 18 }) {
@@ -62,7 +65,8 @@ export struct PadConnectionPage {
     }
     .width('100%')
     .bindContentCover(this.showDeviceDetail, this.DeviceDetailContent(), {
-      modalTransition: ModalTransition.DEFAULT,
+      modalTransition: ModalTransition.NONE,
+      backgroundColor: Color.Transparent,
       onDisappear: () => { this.showDeviceDetail = false },
     })
   }
@@ -150,7 +154,8 @@ export struct PadConnectionPage {
     }
     .width('100%').height(230).justifyContent(FlexAlign.Center).backgroundColor($r('app.color.surface_primary'))
     .borderRadius(24).border({ width: 2, color: $r('app.color.accent'), style: BorderStyle.Dashed })
-    .enabled(this.selectedDeviceName.length > 0).onClick(this.onSelectFile)
+    .enabled(this.selectedDeviceName.length > 0)
+    .onClick(this.onSelectFile)
     .accessibilityText(this.selectedDeviceName.length > 0 ? '选择文件或文件夹并发送' : '暂无已连接设备')
     .accessibilityDescription(this.selectedDeviceName.length > 0 ? `发送给 ${this.selectedDeviceName}` : '请先连接设备')
     .allowDrop([
@@ -204,9 +209,12 @@ export struct PadConnectionPage {
           Repeat<DeviceInfo>(this.connectedDevices)
             .each((item) => { this.DeviceCard(item.item, 'alive') })
             .key((device: DeviceInfo) => `alive-${device.deviceId}`)
-          Repeat<DeviceInfo>(this.offlineDevices)
-            .each((item) => { this.DeviceCard(item.item, 'paired') })
-            .key((device: DeviceInfo) => `paired-${device.deviceId}`)
+          Repeat<DeviceInfo>(this.reachablePairedDevices)
+            .each((item) => { this.DeviceCard(item.item, 'reachable') })
+            .key((device: DeviceInfo) => `reachable-${device.deviceId}`)
+          Repeat<DeviceInfo>(this.unreachablePairedDevices)
+            .each((item) => { this.DeviceCard(item.item, 'offline') })
+            .key((device: DeviceInfo) => `offline-${device.deviceId}`)
           Repeat<DeviceInfo>(this.unpairedDevices)
             .each((item) => { this.DeviceCard(item.item, 'new') })
             .key((device: DeviceInfo) => `new-${device.deviceId}`)
@@ -229,9 +237,12 @@ export struct PadConnectionPage {
       Repeat<DeviceInfo>(this.connectedDevices)
         .each((item) => { this.DeviceIcon(item.item, 'alive') })
         .key((device: DeviceInfo) => `alive-${device.deviceId}`)
-      Repeat<DeviceInfo>(this.offlineDevices)
-        .each((item) => { this.DeviceIcon(item.item, 'paired') })
-        .key((device: DeviceInfo) => `paired-${device.deviceId}`)
+      Repeat<DeviceInfo>(this.reachablePairedDevices)
+        .each((item) => { this.DeviceIcon(item.item, 'reachable') })
+        .key((device: DeviceInfo) => `reachable-${device.deviceId}`)
+      Repeat<DeviceInfo>(this.unreachablePairedDevices)
+        .each((item) => { this.DeviceIcon(item.item, 'offline') })
+        .key((device: DeviceInfo) => `offline-${device.deviceId}`)
       Repeat<DeviceInfo>(this.unpairedDevices)
         .each((item) => { this.DeviceIcon(item.item, 'new') })
         .key((device: DeviceInfo) => `new-${device.deviceId}`)
@@ -244,119 +255,197 @@ export struct PadConnectionPage {
     Stack({ alignContent: Alignment.TopEnd }) {
       Stack() {
         Image(device.platform === 'macOS' ? $r('app.media.device_macbook') : $r('app.media.device_matepad'))
-          .width(28).height(28)
+          .width(28).height(28).colorFilter(this.deviceImageFilter(state))
       }
       .width(52).height(52).borderRadius(26)
-      .backgroundColor(state === 'alive' ? $r('app.color.state_connected_surface') :
-        state === 'paired' ? $r('app.color.surface_primary') : $r('app.color.accent_surface'))
+      .backgroundColor(this.statusSurface(state))
       .border({ width: 2.5, color: this.statusColor(state) })
       if (state === 'alive' && this.selectedDeviceIds.indexOf(device.deviceId) >= 0) {
         Stack() {
           Text('✓').fontSize(9).fontWeight(FontWeight.Bold).fontColor('#FFFFFF')
         }
-        .width(16).height(16).borderRadius(8).backgroundColor($r('app.color.accent_strong'))
+        .width(16).height(16).borderRadius(8).backgroundColor($r('app.color.success'))
         .border({ width: 1.5, color: $r('app.color.surface_primary') })
       }
     }
     .margin({ right: 14, bottom: 6 })
     .onClick(() => {
       this.detailDevice = device
-      this.detailDeviceState = state
       this.showDeviceDetail = true
     })
-    .accessibilityText(`${device.deviceName}，${state === 'alive' ? '已连接' : state === 'paired' ? '已配对未连接' : '未配对'}`)
+    .accessibilityText(`${device.deviceName}，${this.deviceStatus(device, state)}`)
     .accessibilityDescription('点按查看设备详情')
   }
 
-  private isReconnecting(device: DeviceInfo): boolean {
-    return this.reconnectingDeviceIds.indexOf(device.deviceId) >= 0
+  private deviceState(device: DeviceInfo): string {
+    if (this.connectedDevices.some((item: DeviceInfo) => item.deviceId === device.deviceId)) return 'alive'
+    if (this.offlineDevices.some((item: DeviceInfo) => item.deviceId === device.deviceId)) return this.pairedVisualState(device)
+    if (this.unpairedDevices.some((item: DeviceInfo) => item.deviceId === device.deviceId)) return 'new'
+    return 'unavailable'
   }
 
-  private pairedStatusText(device: DeviceInfo): string {
-    return this.isReconnecting(device) ? '正在重新连接…' : '已配对 · 点击重新连接'
+  private currentDetailDevice(device: DeviceInfo): DeviceInfo {
+    const match = (item: DeviceInfo): boolean => item.deviceId === device.deviceId
+    return this.connectedDevices.find(match) ?? this.offlineDevices.find(match) ?? this.unpairedDevices.find(match) ?? device
   }
 
-  /** 蓝色＝识别到但未连接，绿色＝已连接，灰色＝配对过但当前未检测到。 */
+  @Computed
+  get reachablePairedDevices(): Array<DeviceInfo> {
+    return this.offlineDevices.filter((device: DeviceInfo) => this.watchReachableDeviceIds.indexOf(device.deviceId) >= 0)
+  }
+
+  @Computed
+  get unreachablePairedDevices(): Array<DeviceInfo> {
+    return this.offlineDevices.filter((device: DeviceInfo) => this.watchReachableDeviceIds.indexOf(device.deviceId) < 0)
+  }
+
+  // 四种视觉状态独立于配对记录：绿色已连接、琥珀色在线待连接、灰色离线、蓝色未配对。
+  private pairedVisualState(device: DeviceInfo): string {
+    return this.watchReachableDeviceIds.indexOf(device.deviceId) >= 0 ? 'reachable' : 'offline'
+  }
+
+  private deviceStatus(device: DeviceInfo, state: string): string {
+    if (state === 'alive') return `已连接 · ${device.ip}`
+    if (state === 'reachable') return '对方已在线 · 待连接'
+    if (state === 'offline') return '已离线 · 已配对'
+    if (state === 'unavailable') return '暂未发现该设备'
+    return '新设备 · 未配对'
+  }
+
   private statusColor(state: string): ResourceColor {
     if (state === 'alive') return $r('app.color.success')
-    if (state === 'paired') return $r('app.color.text_secondary')
+    if (state === 'reachable') return $r('app.color.device_reachable_text')
+    if (state === 'offline' || state === 'unavailable') return $r('app.color.device_offline_text')
     return $r('app.color.accent')
+  }
+
+  private statusSurface(state: string): ResourceColor {
+    if (state === 'alive') return $r('app.color.state_connected_surface')
+    if (state === 'reachable') return $r('app.color.device_reachable_surface')
+    if (state === 'offline' || state === 'unavailable') return $r('app.color.device_offline_surface')
+    return $r('app.color.accent_surface')
+  }
+
+  private statusBorder(state: string, selected: boolean): ResourceColor {
+    if (state === 'alive') return selected ? $r('app.color.success') : $r('app.color.state_connected_border')
+    if (state === 'reachable') return $r('app.color.device_reachable_border')
+    if (state === 'offline' || state === 'unavailable') return $r('app.color.device_offline_border')
+    return $r('app.color.accent')
+  }
+
+  private deviceImageFilter(state: string): ColorFilter {
+    if (state === 'offline' || state === 'unavailable') {
+      return new ColorFilter([
+        0.2126, 0.7152, 0.0722, 0, 0,
+        0.2126, 0.7152, 0.0722, 0, 0,
+        0.2126, 0.7152, 0.0722, 0, 0,
+        0, 0, 0, 1, 0
+      ])
+    }
+    return new ColorFilter([1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0])
   }
 
   @Builder
   private DeviceDetailContent() {
-    Column() {
+    Stack({ alignContent: Alignment.Center }) {
+      // 与设置弹窗使用同一颜色的静态蒙版；点外部只关闭，不触发首页动作。
+      Column()
+        .width('100%').height('100%')
+        .backgroundColor(popupScrimColor())
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+        .accessibilityLevel('no')
+        .hitTestBehavior(HitTestMode.Block)
+        .onClick(() => { this.showDeviceDetail = false })
       if (this.detailDevice) {
-        this.DeviceDetailCard(this.detailDevice, this.detailDeviceState)
+        this.DeviceDetailCard(this.currentDetailDevice(this.detailDevice), this.deviceState(this.detailDevice))
       }
     }
-    .width('100%').height('100%').justifyContent(FlexAlign.Center)
-    .backgroundColor($r('app.color.scrim'))
-    .onClick(() => { this.showDeviceDetail = false })
+    .width('100%').height('100%')
+    .onSizeChange((_previous, next) => { this.detailWindowHeight = Number(next.height) })
   }
 
   @Builder
   private DeviceDetailCard(device: DeviceInfo, state: string) {
-    Column({ space: 16 }) {
-      Stack() {
-        Image(device.platform === 'macOS' ? $r('app.media.device_macbook') : $r('app.media.device_matepad'))
-          .width(38).height(38)
-      }
-      .width(72).height(72).borderRadius(36)
-      .backgroundColor(state === 'alive' ? $r('app.color.state_connected_surface') :
-        state === 'paired' ? $r('app.color.surface_primary') : $r('app.color.accent_surface'))
-      .border({ width: 3, color: this.statusColor(state) })
-      Column({ space: 4 }) {
-        Text(device.deviceName).fontSize(19).fontWeight(FontWeight.Bold)
-          .fontColor($r('app.color.text_primary')).textAlign(TextAlign.Center).maxLines(2)
-        Text(this.systemVersionLabel(device)).fontSize(12).fontColor($r('app.color.text_secondary'))
-          .textAlign(TextAlign.Center)
-        Text(state === 'alive' ? `已连接 · ${device.ip}` :
-          state === 'paired' ? this.pairedStatusText(device) : '新设备 · 尚未配对')
-          .fontSize(13).fontWeight(FontWeight.Medium).fontColor(this.statusColor(state)).textAlign(TextAlign.Center)
-      }.width('100%')
-      Column({ space: 10 }) {
-        if (state === 'new') {
+    Column({ space: 12 }) {
+      Text(device.deviceName).fontSize(17).fontWeight(FontWeight.Medium)
+        .fontColor($r('app.color.text_primary')).textAlign(TextAlign.Center)
+        .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+        .width('100%')
+      Scroll() {
+        Column({ space: 6 }) {
+          Stack() {
+            Image(device.platform === 'macOS' ? $r('app.media.device_macbook') : $r('app.media.device_matepad'))
+              .width(34).height(34).colorFilter(this.deviceImageFilter(state))
+          }
+          .width(56).height(56).borderRadius(28)
+          .backgroundColor(this.statusSurface(state))
+          .border({ width: 1, color: this.statusBorder(state, false) })
+          Text(this.systemVersionLabel(device)).fontSize(12).fontColor($r('app.color.text_secondary'))
+            .textAlign(TextAlign.Center)
+          Text(this.deviceStatus(device, state))
+            .fontSize(13).fontWeight(FontWeight.Medium).fontColor(this.statusColor(state)).textAlign(TextAlign.Center)
+          if (state === 'offline') {
+            Text('请在对方设备打开 HM互传，上线后会自动连接。')
+              .fontSize(12).fontColor($r('app.color.text_secondary'))
+              .textAlign(TextAlign.Center).padding({ top: 4 })
+          }
+        }.width('100%')
+      }.width('100%').constraintSize({ maxHeight: Math.max(44, popupBodyHeight(this.detailWindowHeight) - 45) })
+        .scrollable(ScrollDirection.Vertical).scrollBar(BarState.Auto)
+      if (state === 'unavailable') {
+        Row() {
+          this.DetailActionButton('关闭', false, false, () => { this.showDeviceDetail = false })
+        }.width('100%').padding({ left: 8, right: 8 })
+      } else if (state === 'new') {
+        Row() {
+          this.DetailActionButton('关闭', false, false, () => { this.showDeviceDetail = false })
+          this.DetailDivider()
           this.DetailActionButton('输入配对码', true, false,
             () => { this.onPairDevice(device); this.showDeviceDetail = false })
+        }.width('100%').padding({ left: 8, right: 8 })
+      } else {
+        if (state === 'alive' || state === 'reachable') {
+          Row() {
+            if (state === 'reachable') {
+              this.DetailActionButton('重新连接', true, false,
+                () => { this.onReconnectDevice(device); this.showDeviceDetail = false })
+            } else {
+              this.DetailActionButton(
+                this.selectedDeviceIds.indexOf(device.deviceId) >= 0 ? '取消发送目标' : '选为发送目标',
+                true, false, () => { this.onToggleTarget(device); this.showDeviceDetail = false })
+              if (this.canStartScreenCast(device)) {
+                this.DetailDivider()
+                this.DetailActionButton(this.isCasting(device) ? '停止投屏' : '开始投屏', false, this.isCasting(device),
+                  () => {
+                    if (this.isCasting(device)) this.onStopCast(); else this.onStartCast(device)
+                    this.showDeviceDetail = false
+                  })
+              }
+            }
+          }.width('100%').padding({ left: 8, right: 8 })
         }
-        if (state === 'paired') {
-          this.DetailActionButton(this.isReconnecting(device) ? '正在重新连接…' : '重新连接', true, false,
-            () => { this.onReconnectDevice(device); this.showDeviceDetail = false })
+        Row() {
           this.DetailActionButton('忘记设备', false, true,
             () => { this.onForgetDevice(device); this.showDeviceDetail = false })
-        }
-        if (state === 'alive') {
-          this.DetailActionButton(
-            this.selectedDeviceIds.indexOf(device.deviceId) >= 0 ? '取消选为发送目标' : '选为发送目标',
-            true, false, () => { this.onToggleTarget(device); this.showDeviceDetail = false })
-          if (this.canStartScreenCast(device)) {
-            this.DetailActionButton(this.isCasting(device) ? '停止投屏' : '开始投屏', false, this.isCasting(device),
-              () => {
-                if (this.isCasting(device)) this.onStopCast(); else this.onStartCast(device)
-                this.showDeviceDetail = false
-              })
-          }
-          this.DetailActionButton('忘记设备', false, true,
-            () => { this.onForgetDevice(device); this.showDeviceDetail = false })
-        }
-      }.width('100%')
-      Text('关闭').fontSize(14).fontColor($r('app.color.text_secondary'))
-        .onClick(() => { this.showDeviceDetail = false })
+          this.DetailDivider()
+          this.DetailActionButton('关闭', false, false, () => { this.showDeviceDetail = false })
+        }.width('100%').padding({ left: 8, right: 8 })
+      }
     }
-    .width('86%').constraintSize({ maxWidth: 380 }).padding(24)
-    .backgroundColor($r('app.color.surface_primary')).borderRadius(22)
-    .shadow({ radius: 20, color: '#0000001A', offsetY: 8 })
+    .width('86%').constraintSize({ maxWidth: 380 }).padding(20)
+    .attributeModifier(this.popupSurface)
     .onClick(() => {})
   }
 
   @Builder
+  private DetailDivider() {
+    Divider().vertical(true).height(20).strokeWidth(0.5)
+      .color($r('app.color.text_secondary')).opacity(0.35).hitTestBehavior(HitTestMode.None)
+  }
+
+  @Builder
   private DetailActionButton(title: string, primary: boolean, danger: boolean, action: () => void) {
-    Button(title).width('100%').height(44).fontSize(15).fontWeight(FontWeight.Medium)
-      .fontColor(primary ? '#FFFFFF' : danger ? $r('app.color.danger') : $r('app.color.text_primary'))
-      .backgroundColor(primary ? $r('app.color.accent_strong') :
-        danger ? $r('app.color.danger_surface') : $r('app.color.control_track'))
-      .borderRadius(12).onClick(action)
+    DialogActionButton({ title, primary, danger, action }).layoutWeight(1)
   }
 
   private totalDeviceCount(): number {
@@ -371,14 +460,12 @@ export struct PadConnectionPage {
   private DeviceCard(device: DeviceInfo, state: string) {
     Row({ space: 9 }) {
       Image(device.platform === 'macOS' ? $r('app.media.device_macbook') : $r('app.media.device_matepad'))
-        .width(34).height(34).borderRadius(10)
+        .width(34).height(34).borderRadius(10).colorFilter(this.deviceImageFilter(state))
       Column({ space: 3 }) {
         Text(device.deviceName).fontSize(13).fontWeight(FontWeight.Bold).fontColor($r('app.color.text_primary')).maxLines(1)
         Text(this.systemVersionLabel(device)).fontSize(9).fontColor($r('app.color.text_secondary')).maxLines(1)
-        Text(state === 'alive' ? `已连接 · ${device.ip}` :
-          state === 'paired' ? this.pairedStatusText(device) : '新设备 · 点击输入配对码')
-          .fontSize(10).fontColor(state === 'alive' ? $r('app.color.success') :
-            state === 'paired' ? $r('app.color.accent') : $r('app.color.text_secondary')).maxLines(1)
+        Text(this.deviceStatus(device, state))
+          .fontSize(10).fontColor(this.statusColor(state)).maxLines(1)
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
       if (state === 'alive' && this.canStartScreenCast(device)) {
         Button(this.castDeviceId === device.deviceId && this.castState !== 'idle' ? '停止' : '投屏')
@@ -394,27 +481,25 @@ export struct PadConnectionPage {
       } else {
         Text(state === 'alive' && this.selectedDeviceIds.indexOf(device.deviceId) >= 0 ? '✓' : state === 'alive' ? '●' : '›')
           .fontSize(state === 'alive' ? 16 : 22)
-          .fontColor(state === 'alive' ? $r('app.color.success') :
-            state === 'paired' ? $r('app.color.accent') : $r('app.color.text_secondary'))
+          .fontColor(this.statusColor(state))
       }
     }
     .width(this.compactLayout ? '100%' : 250).height(66).padding({ left: 11, right: 11 })
     .margin({ right: 10, bottom: 10 })
-    .backgroundColor(state === 'alive' ? $r('app.color.state_connected_surface') :
-      state === 'paired' ? $r('app.color.state_paired_surface') : $r('app.color.surface_primary'))
+    .backgroundColor(this.statusSurface(state))
     .borderRadius(17)
-    .border({ width: this.selectedDeviceIds.indexOf(device.deviceId) >= 0 ? 2 : 1,
-      color: this.selectedDeviceIds.indexOf(device.deviceId) >= 0 ? $r('app.color.accent') :
-        state === 'alive' ? $r('app.color.state_connected_border') :
-          state === 'paired' ? $r('app.color.state_paired_border') : $r('app.color.divider') })
+    .border({ width: state === 'alive' && this.selectedDeviceIds.indexOf(device.deviceId) >= 0 ? 2 : 1,
+      color: this.statusBorder(state, this.selectedDeviceIds.indexOf(device.deviceId) >= 0) })
     .onClick(() => {
       if (state === 'new') this.onPairDevice(device)
-      else if (state === 'paired') this.onReconnectDevice(device)
-      else this.onToggleTarget(device)
+      else if (state === 'offline' || state === 'reachable') {
+        this.detailDevice = device
+        this.showDeviceDetail = true
+      } else this.onToggleTarget(device)
     })
-    .accessibilityText(`${device.deviceName}，${state === 'alive' ? '已连接' : state === 'paired' ? '已配对未连接' : '未配对'}`)
+    .accessibilityText(`${device.deviceName}，${this.deviceStatus(device, state)}`)
     .accessibilityDescription(state === 'alive' ? '点按选择或取消发送目标，长按可忘记设备' :
-      state === 'paired' ? '点按重新连接，长按可忘记设备' : '点按输入配对码')
+      state === 'new' ? '点按输入配对码' : '点按查看设备详情')
     .gesture(
       LongPressGesture({ repeat: false, duration: 600 })
         .onAction(() => {

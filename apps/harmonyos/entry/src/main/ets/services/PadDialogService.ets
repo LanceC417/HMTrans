@@ -1,4 +1,5 @@
 import { UIContext } from '@kit.ArkUI'
+import { showPopupConfirmation } from '../common/PopupMaterial'
 
 /**
  * 集中管理 Pad 确认对话框，让页面状态代码只处理最终选择。
@@ -12,7 +13,7 @@ export class PadDialogService {
     confirmText: string = '确认',
   ): Promise<boolean> {
     try {
-      const result = await context.getPromptAction().showDialog({
+      const result = await showPopupConfirmation(context, {
         title,
         message,
         buttons: [
@@ -33,7 +34,7 @@ export class PadDialogService {
     sizeText: string,
   ): Promise<boolean> {
     try {
-      const result = await context.getPromptAction().showDialog({
+      const result = await showPopupConfirmation(context, {
         title: `接收来自 ${sender} 的文件？`,
         message: `${fileName}\n大小：${sizeText}\n首次确认后会信任此设备。`,
         buttons: [
@@ -50,7 +51,7 @@ export class PadDialogService {
   /** 返回 0 表示返回，1 表示取消并保留，2 表示取消并删除。 */
   async cancellationPolicy(context: UIContext, title: string, message: string): Promise<number> {
     try {
-      const result = await context.getPromptAction().showDialog({
+      const result = await showPopupConfirmation(context, {
         title,
         message,
         buttons: [

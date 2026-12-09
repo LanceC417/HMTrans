@@ -153,6 +153,27 @@ export interface UnpairRequest {
   signature: string
 }
 
+export const LINK_WATCH_CAPABILITY: string = 'link-watch-v1'
+
+/** 认证过的长连接保活帧。ACK 保留请求的身份、随机数与时间戳。 */
+export interface LinkWatchFrame {
+  type: 'link_watch' | 'link_watch_ack'
+  requesterDeviceId: string
+  targetDeviceId: string
+  requestId: string
+  issuedAt: number
+  signature: string
+}
+
+export function linkWatchAuthenticationText(frame: LinkWatchFrame): string {
+  return canonicalFields([frame.type, frame.requesterDeviceId, frame.targetDeviceId,
+    frame.requestId, String(frame.issuedAt)])
+}
+
+export function supportsLinkWatch(device: DeviceInfo): boolean {
+  return device.transferCapabilities?.includes(LINK_WATCH_CAPABILITY) ?? false
+}
+
 export interface UnpairResponse {
   type: 'unpair_response'
   accepted: boolean

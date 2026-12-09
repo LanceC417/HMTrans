@@ -7,6 +7,7 @@ export interface TransferNotificationHost {
   runOnUi(task: () => void): void
   toggleTransferPause(item: TransferListItem): void
   cancelTransfer(item: TransferListItem): void
+  openTransferPage?: () => void
 }
 
 /** 将通知栏操作绑定到页面使用的同一份任务状态，并负责对称注销监听。 */
@@ -34,7 +35,9 @@ export class TransferNotificationActionService {
 
   private handle(action: string): void {
     this.host.runOnUi(() => {
-      if (action === 'pause_all') {
+      if (action === 'open_transfers') {
+        this.host.openTransferPage?.()
+      } else if (action === 'pause_all') {
         const active = this.host.currentTransfers.filter((row: TransferListItem) =>
           row.state === TransferState.Active || row.state === TransferState.Preparing)
         const rows = active.length > 0 ? active : this.host.currentTransfers.filter((row: TransferListItem) =>

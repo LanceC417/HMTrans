@@ -279,6 +279,48 @@ public struct UnpairRequest: Codable, Sendable {
     }
 }
 
+/// Authenticated heartbeat on a persistent peer TCP connection.
+public let hmTransLinkWatchCapability = "link-watch-v1"
+
+public struct LinkWatchFrame: Codable, Sendable {
+    public let type: String
+    public let requesterDeviceId: String
+    public let targetDeviceId: String
+    public let requestId: String
+    public let issuedAt: Int64
+    public let signature: String
+
+    public init(type: String, requesterDeviceId: String, targetDeviceId: String, requestId: String,
+                issuedAt: Int64, sharedSecret: String) throws {
+        self.type = type
+        self.requesterDeviceId = requesterDeviceId
+        self.targetDeviceId = targetDeviceId
+        self.requestId = requestId
+        self.issuedAt = issuedAt
+        self.signature = try hmTransAuthenticationCode(
+            sharedSecret: sharedSecret, purpose: hmTransLinkWatchCapability,
+            canonicalText: Self.canonical(type, requesterDeviceId, targetDeviceId, requestId, issuedAt)
+        )
+    }
+
+    public func isAuthentic(using secret: String) -> Bool {
+        guard !requesterDeviceId.isEmpty, requesterDeviceId.utf8.count <= 128,
+              !targetDeviceId.isEmpty, targetDeviceId.utf8.count <= 128,
+              !requestId.isEmpty, requestId.utf8.count <= 80, signature.count == 64,
+              abs(Double(issuedAt) - Date().timeIntervalSince1970 * 1000) <= 15_000,
+              let expected = try? hmTransAuthenticationCode(
+                sharedSecret: secret, purpose: hmTransLinkWatchCapability,
+                canonicalText: Self.canonical(type, requesterDeviceId, targetDeviceId, requestId, issuedAt)
+              ) else { return false }
+        return hmTransSecureHexEquals(signature, expected)
+    }
+
+    private static func canonical(_ type: String, _ requester: String, _ target: String,
+                                  _ id: String, _ issuedAt: Int64) -> String {
+        canonicalFields([type, requester, target, id, String(issuedAt)])
+    }
+}
+
 public struct UnpairResponse: Codable, Sendable {
     public let type: String
     public let accepted: Bool

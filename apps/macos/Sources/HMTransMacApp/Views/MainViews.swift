@@ -1,9 +1,11 @@
 import AppKit
+import CoreWLAN
 import SwiftUI
 
 /// 为标准 macOS“设置”命令保留的辅助设置场景。
 struct SettingsView: View {
     let model: TransferViewModel
+    @State private var showingNetworkDiagnosis = false
 
     var body: some View {
         Form {
@@ -11,7 +13,8 @@ struct SettingsView: View {
                 LabeledContent("保存位置", value: model.receiveDirectory)
                 Button("选择接收目录") { model.chooseReceiveDirectory() }
             }
-            Section("网络") {
+            Button("局域网体检") { showingNetworkDiagnosis = true }
+            Section("网络服务") {
                 LabeledContent("接收端口", value: String(model.port))
                 LabeledContent("设备名称", value: model.deviceName)
             }
@@ -19,6 +22,76 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .padding(20)
         .frame(width: 520)
+        .sheet(isPresented: $showingNetworkDiagnosis) {
+            MacNetworkDiagnosisView(model: model)
+        }
+    }
+}
+
+/// 读取本机已有状态，不向其他设备发探测包，也不申请新的权限。
+struct MacNetworkDiagnosisView: View {
+    let model: TransferViewModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var wiFiSummary = "正在读取…"
+    @State private var checkGeneration = 0
+    @State private var checking = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("局域网体检").font(.title2.bold())
+            Text("查看本机 Wi-Fi 和 HM互传设备发现状态。").foregroundStyle(.secondary)
+            Grid(alignment: .leading, horizontalSpacing: 24, verticalSpacing: 10) {
+                GridRow { Text("Wi-Fi"); Text(wiFiSummary).foregroundStyle(.secondary) }
+                GridRow {
+                    Text("自动发现")
+                    Text(!model.discoveryEnabled ? "已关闭" : model.discovery == nil ? "未运行" : "运行中")
+                        .foregroundStyle(.secondary)
+                }
+                GridRow {
+                    Text("接收服务")
+                    Text(model.receiverRunning ? "运行中" : "未运行").foregroundStyle(.secondary)
+                }
+                GridRow {
+                    Text("设备")
+                    Text("发现 \(model.nearbyDevices.count) 台 · 已连接 \(model.connectedDevices.count) 台")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Text("找不到设备时，请确认两台设备在同一局域网，且对方已打开 HM互传。")
+                .foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("关闭") { dismiss() }
+                Button("重新检查") {
+                    checking = true
+                    checkGeneration += 1
+                }.disabled(checking)
+            }
+        }
+        .padding(24)
+        .frame(width: 440)
+        .task(id: checkGeneration) {
+            let summary = await Task.detached(priority: .utility) { Self.readWiFiSummary() }.value
+            guard !Task.isCancelled else { return }
+            wiFiSummary = summary
+            checking = false
+        }
+    }
+
+    private nonisolated static func readWiFiSummary() -> String {
+        guard let interface = CWWiFiClient.shared().interface(), let channel = interface.wlanChannel() else {
+            return "无可读的 Wi-Fi 信道（可能使用有线连接）"
+        }
+        let band: String
+        switch channel.channelBand.rawValue {
+        case 1: band = "2.4 GHz"
+        case 2: band = "5 GHz"
+        case 3: band = "6 GHz"
+        default: band = "频段未知"
+        }
+        let rssi = interface.rssiValue()
+        let signal = rssi < 0 ? "\(rssi) dBm" : "信号不可用"
+        return "\(band) · 信道 \(channel.channelNumber) · \(signal)"
     }
 }
 

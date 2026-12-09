@@ -3,6 +3,7 @@ import { preferences } from '@kit.ArkData'
 import { DEFAULT_CAST_PORT, DEFAULT_PORT, DEVICE_TTL_MS, DISCOVERY_PORT, DeviceInfo, FileMeta } from '../common/Protocol'
 import { HMTRANS_SECURITY_VERSION } from '../common/PairingSecurity'
 import { nowText } from '../common/Formatters'
+import { showPopupMessage } from '../common/PopupMaterial'
 import {
   TransferDirection,
   TransferListItem,
@@ -38,8 +39,10 @@ import { NetworkDiagnosisReport, NetworkDiagnosisService } from '../services/Net
 import { PadDialogService } from '../services/PadDialogService'
 import { DeviceIdentityService } from '../services/DeviceIdentityService'
 import { TransferNotificationActionService } from '../services/TransferNotificationActionService'
+import { TransferLiveViewDirection, TransferLiveViewService } from '../services/TransferLiveViewService'
 import { CastNetworkTestState, CastSenderState } from '../services/ScreenCastSenderService'
 import { TransferSnapshot, TransferStore } from '../persistence/TransferStore'
+import { cryptoFramework } from '@kit.CryptoArchitectureKit'
 import { errorText } from '../common/ErrorText'
 import { PadTransferController } from '../controllers/PadTransferController'
 import { PadNetworkController } from '../controllers/PadNetworkController'
@@ -56,6 +59,11 @@ const PRIVACY_POLICY_URL: string = 'https://hmt.tppc.top/privacy.html'
 const MAX_PENDING_UI_TASKS: number = 256
 const PENDING_UI_TASK_TTL_MS: number = 2 * 60 * 1000
 const MAX_PENDING_UI_TASK_ATTEMPTS: number = 2
+const MAX_HISTORY_ITEMS: number = 500
+// v0.3.5 ships ordinary background progress only; validate the system entitlement in a later release.
+const ENABLE_TRANSFER_LIVE_VIEW: boolean = false
+
+const MAX_PAIRING_INPUT_LENGTH: number = 6
 
 interface PendingUiTask {
   operation: () => void
@@ -76,6 +84,7 @@ struct Index {
   @Local selectedDeviceId: string = ''
   @Local selectedDeviceIds: Array<string> = []
   @Local reconnectingDeviceIds: Array<string> = []
+  @Local watchReachableDeviceIds: Array<string> = []
   @Local trustedDeviceIds: Array<string> = []
   @Local persistedDevices: Array<DeviceInfo> = []
   @Local currentTransfers: Array<TransferListItem> = []
@@ -165,6 +174,14 @@ struct Index {
   private bootstrapInFlight: boolean = false
   /** 后台保活/通知同步失败时只提示一次，避免每秒进度都刷新同一条错误。 */
   private lastBackgroundSyncError: string = ''
+  // Produces only a generic status-bar capsule. The same privacy-safe progress may appear on system-managed surfaces.
+  private liveViewPresent: boolean = false
+  private readonly transferLiveView: TransferLiveViewService = new TransferLiveViewService(ENABLE_TRANSFER_LIVE_VIEW, (present: boolean) => {
+    this.liveViewPresent = present
+    this.syncBackgroundTransferState()
+  })
+  private readonly manuallyStartedLiveViewIds: Set<string> = new Set()
+  private liveViewSessionId: string = ''
   private pageActive: boolean = false
   private pendingUiTasks: Array<PendingUiTask> = []
   private privacyAccepted: boolean = false
@@ -206,6 +223,8 @@ struct Index {
       return
     }
     this.notificationActionService.register(this.abilityContext())
+    if (AppStorage.get<boolean>('hmtransOpenTransfersPending') === true) this.openTransferPage()
+    this.syncBackgroundTransferState()
     this.network().startDevicePruning()
     this.networkChangeService.start(() => this.network().handleNetworkChanged())
     this.statusText = this.selectedDevice ? this.statusText : '正在重新发现设备'
@@ -223,7 +242,20 @@ struct Index {
     this.network().clearLifecycleTimers()
     this.transfers().clearLifecycleTimers()
     this.notificationActionService.unregister(this.abilityContext())
+    this.transferLiveView.sync(this.abilityContext(), undefined, false)
     this.networkChangeService.stop()
+    if (this.pairingTimer !== undefined) {
+      clearInterval(this.pairingTimer)
+      this.pairingTimer = undefined
+    }
+    if (this.persistenceTimer !== undefined) {
+      clearTimeout(this.persistenceTimer)
+      this.persistenceTimer = undefined
+    }
+    if (this.pruneTimer !== undefined) {
+      clearInterval(this.pruneTimer)
+      this.pruneTimer = undefined
+    }
     this.persistTransferState(true)
     this.screenCastController.stop('应用已退出').catch(() => {})
     this.network().stopDiscovery().catch(() => {})
@@ -259,38 +291,47 @@ struct Index {
   @Builder
   private MainLayout() {
     Stack({ alignContent: Alignment.Bottom }) {
-      Scroll() {
-        this.PageContent()
+      Column() {
+        // Keep the selection actions reachable even for a long-pressed row deep in the list.
+        if (this.historySelectionMode && this.activePage === 'history') {
+          Column() {
+            HistorySelectionBar({
+              selectedCount: this.historySelectedIds.length,
+              allSelected: this.isAllHistorySelected(),
+              canSelect: this.selectableHistoryIds().length > 0,
+              onExit: () => this.exitHistorySelection(),
+              onToggleSelectAll: () => this.toggleSelectAllHistory(),
+              onDelete: () => this.confirmDeleteSelectedHistory(),
+            })
+          }
+          .width('100%')
+          .padding({ left: this.compactLayout ? 18 : 30, right: this.compactLayout ? 18 : 30, top: 52, bottom: 4 })
+          .backgroundColor($r('app.color.app_background'))
+        }
+        Scroll() {
+          this.PageContent()
+        }
+        .width('100%').layoutWeight(1)
+        .scrollable(ScrollDirection.Vertical)
+        .scrollBar(BarState.Off)
+        .backgroundColor($r('app.color.app_background'))
+        .padding({ bottom: this.historySelectionMode ? 0 : 92 })
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
       }
-      .width('100%')
-      .height('100%')
-      .scrollable(ScrollDirection.Vertical)
-      .scrollBar(BarState.Off)
-      .backgroundColor($r('app.color.app_background'))
-      .padding({ bottom: 92 })
-      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+      .width('100%').height('100%')
       .onAreaChange((_oldArea, newArea) => {
-        const width = Number.parseFloat(`${newArea.width}`)
+        const width = Number.parseFloat('' + newArea.width)
         this.compactLayout = Number.isFinite(width) && width < 760
       })
 
-      // 多选期间用底部操作栏顶掉悬浮 Dock：退出多选唯一的出口是顶部“取消”，
-      // 这样删除范围和删除动作始终在同一屏内闭环。
-      if (this.historySelectionMode) {
-        HistorySelectionBar({
-          selectedCount: this.historySelectedIds.length,
-          allSelected: this.isAllHistorySelected(),
-          onToggleSelectAll: () => this.toggleSelectAllHistory(),
-          onDelete: () => this.confirmDeleteSelectedHistory(),
-        })
-      } else {
+      if (!this.historySelectionMode) {
         BottomDock({ activePage: this.activePage, onPageChanged: (page: string) => { this.activePage = page } })
       }
       if (this.pairingTarget) {
         PairingOverlay({
           deviceName: this.pairingTarget.deviceName,
           input: this.pairingInput,
-          onInputChanged: (value: string) => { this.pairingInput = value },
+          onInputChanged: (value: string) => { this.pairingInput = value.replace(/\D/g, '').substring(0, MAX_PAIRING_INPUT_LENGTH) },
           onCancel: () => { this.pairingTarget = undefined; this.pairingInput = '' },
           onSubmit: () => this.network().submitPairing(),
         })
@@ -380,7 +421,8 @@ struct Index {
     .constraintSize({ minHeight: '100%' })
     .alignItems(HorizontalAlign.Start)
     .justifyContent(FlexAlign.Start)
-    .padding({ left: this.compactLayout ? 18 : 30, right: this.compactLayout ? 18 : 30, top: 52, bottom: 28 })
+    .padding({ left: this.compactLayout ? 18 : 30, right: this.compactLayout ? 18 : 30,
+      top: this.historySelectionMode && this.activePage === 'history' ? 4 : 52, bottom: 28 })
   }
 
   @Builder
@@ -395,12 +437,12 @@ struct Index {
       pairingSeconds: this.pairingSeconds,
       connectedDevices: this.connectedDevices,
       offlineDevices: this.offlineDevices,
+      watchReachableDeviceIds: this.watchReachableDeviceIds,
+      onReconnectDevice: (device: DeviceInfo) => this.network().reconnectReachableDevice(device),
       unpairedDevices: this.unpairedDevices,
-      reconnectingDeviceIds: this.reconnectingDeviceIds,
       selectedDeviceIds: this.selectedDeviceIds,
       onRegenerateCode: () => this.regeneratePairingCode(),
       onPairDevice: (device: DeviceInfo) => this.network().beginPairing(device),
-      onReconnectDevice: (device: DeviceInfo) => this.network().reconnectTrustedDevice(device),
       onToggleTarget: (device: DeviceInfo) => this.network().toggleTransferTarget(device),
       onForgetDevice: (device: DeviceInfo) => this.confirmForgetDevice(device),
       castState: this.castState,
@@ -422,7 +464,7 @@ struct Index {
       historyTransfers: this.historyTransfers,
       historyFilter: this.historyFilter,
       compactLayout: this.compactLayout,
-      onFilterChanged: (value: string) => { this.historyFilter = value },
+      onFilterChanged: (value: string) => { if (!this.historySelectionMode) this.historyFilter = value },
       onTogglePause: (item: TransferListItem) => this.toggleTransferPause(item),
       onCancel: (item: TransferListItem) => this.confirmCancelTransfer(item),
       onToggleGroup: (item: TransferListItem) => this.toggleTransferGroup(item),
@@ -436,7 +478,6 @@ struct Index {
       onEnterSelection: (id: string) => this.enterHistorySelection(id),
       onToggleSelection: (id: string) => this.toggleHistorySelection(id),
       onToggleGroupSelection: (ids: Array<string>) => this.toggleHistoryGroupSelection(ids),
-      onExitSelection: () => this.exitHistorySelection(),
     })
   }
 
@@ -486,11 +527,7 @@ struct Index {
   }
 
   showToast(message: string): void {
-    try {
-      this.getUIContext().getPromptAction().showToast({ message, duration: 3000 })
-    } catch (_err) {
-      // 异步权限检查结束时页面可能已开始退出。
-    }
+    showPopupMessage(this.getUIContext(), message)
   }
 
   confirmCancellation(title: string, message: string): Promise<number> {
@@ -516,7 +553,7 @@ struct Index {
       this.statusText = `请先重新连接 ${item.peerName}`
       return
     }
-    if (!this.archiveService.sourceExists(item.stagingPath)) {
+    if (!this.isSafeStagingPath(item.stagingPath) || !this.archiveService.sourceExists(item.stagingPath)) {
       this.statusText = '源文件副本已不存在，请重新选择文件发送'
       return
     }
@@ -597,6 +634,7 @@ struct Index {
   }
 
   private toggleSelectAllHistory(): void {
+    if (this.selectableHistoryIds().length === 0) return
     this.historySelectedIds = this.isAllHistorySelected() ? [] : this.selectableHistoryIds()
   }
 
@@ -676,6 +714,7 @@ struct Index {
       this.runOnUi(() => {
         this.initializationComplete = completed
         this.initializationFailed = !completed && this.privacyAccepted
+        if (completed && AppStorage.get<boolean>('hmtransOpenTransfersPending') === true) this.openTransferPage()
       })
     }).catch((err: Error) => {
       this.runOnUi(() => {
@@ -841,9 +880,13 @@ struct Index {
       const restoredCurrent: Array<TransferListItem> = []
       const unavailableHistory: Array<TransferListItem> = []
       snapshot.current.forEach((item: TransferListItem) => {
-        if (item.direction === TransferDirection.Sending && !this.archiveService.sourceExists(item.stagingPath)) {
-          unavailableHistory.push(this.sourceUnavailableItem(item))
-          return
+        if (item.direction === TransferDirection.Sending) {
+          const sp = item.stagingPath
+          const safe = this.isSafeStagingPath(sp) && this.archiveService.sourceExists(sp)
+          if (!safe) {
+            unavailableHistory.push(this.sourceUnavailableItem(item))
+            return
+          }
         }
         if (item.state === TransferState.Active || item.state === TransferState.Preparing ||
           item.state === TransferState.Verifying) {
@@ -856,11 +899,12 @@ struct Index {
       this.currentTransfers = restoredCurrent
       // 历史列表按任务 ID 去重：重复键会让 Repeat 渲染出多条相同记录。
       const seenHistoryIds: Array<string> = []
-      this.historyTransfers = unavailableHistory.concat(snapshot.history).filter((item: TransferListItem) => {
+      const deduped = unavailableHistory.concat(snapshot.history).filter((item: TransferListItem) => {
         if (seenHistoryIds.indexOf(item.id) >= 0) return false
         seenHistoryIds.push(item.id)
         return true
       })
+      this.historyTransfers = deduped.length > MAX_HISTORY_ITEMS ? deduped.slice(0, MAX_HISTORY_ITEMS) : deduped
       this.persistTransferState(true)
     } catch (err) {
       this.statusText = `传输记录恢复失败：${errorText(err)}`
@@ -881,6 +925,9 @@ struct Index {
   }
 
   persistTransferState(immediate: boolean = false): void {
+    if (this.historyTransfers.length > MAX_HISTORY_ITEMS) {
+      this.historyTransfers = this.historyTransfers.slice(0, MAX_HISTORY_ITEMS)
+    }
     if (immediate) {
       if (this.persistenceTimer !== undefined) {
         clearTimeout(this.persistenceTimer)
@@ -896,6 +943,9 @@ struct Index {
     }
     this.persistenceTimer = setTimeout(() => {
       this.persistenceTimer = undefined
+      if (this.historyTransfers.length > MAX_HISTORY_ITEMS) {
+        this.historyTransfers = this.historyTransfers.slice(0, MAX_HISTORY_ITEMS)
+      }
       this.transferStore.saveSnapshot(this.currentTransfers, this.historyTransfers).catch((err: Error) => {
         this.runOnUi(() => { this.statusText = `传输状态保存失败：${errorText(err)}` })
       })
@@ -903,7 +953,16 @@ struct Index {
   }
 
   private regeneratePairingCode(): void {
-    const raw = `${100000 + Math.floor(Math.random() * 900000)}`
+    let codeNumber: number = 0
+    try {
+      const random = cryptoFramework.createRandom().generateRandomSync(4)
+      const bytes = random.data
+      const value = (bytes[0] << 24 | bytes[1] << 16 | bytes[2] << 8 | bytes[3]) >>> 0
+      codeNumber = 100000 + (value % 900000)
+    } catch (_e) {
+      codeNumber = 100000 + Math.floor(Math.random() * 900000)
+    }
+    const raw = `${codeNumber}`.padStart(6, '0')
     this.pairingCode = `${raw.substring(0, 3)} ${raw.substring(3, 6)}`
     this.pairingSeconds = 180
     if (this.pairingTimer !== undefined) {
@@ -1038,7 +1097,7 @@ struct Index {
       this.trustedDeviceIds = this.trustedDeviceIds.concat([deviceId])
     }
     this.trustedFingerprints.set(deviceId, fingerprint)
-    if (sharedSecret && sharedSecret.length === 64) {
+    if (sharedSecret && sharedSecret.length === 64 && /^[0-9a-fA-F]{64}$/.test(sharedSecret)) {
       this.trustedSharedSecrets.set(deviceId, sharedSecret.toLowerCase())
       this.trustedSecurityVersions.set(deviceId, HMTRANS_SECURITY_VERSION)
     }
@@ -1082,6 +1141,17 @@ struct Index {
       .filter((item: DeviceInfo) => item.deviceId !== device.deviceId)
       .concat([device])
     await this.transferStore.upsertDevice(device)
+  }
+
+  /** 校验本地暂存路径是否在应用私有目录内，防止数据库篡改导致的路径穿越。 */
+  private isSafeStagingPath(path: string | undefined): boolean {
+    if (!path || path.length === 0) return false
+    if (path.length > 1024) return false
+    if (path.indexOf('..') >= 0) return false
+    // 正常暂存路径必含 /HMTrans/，且为绝对路径。
+    if (path.indexOf('/HMTrans/') < 0) return false
+    if (path.indexOf('\0') >= 0) return false
+    return true
   }
 
   /** 保留最近若干个已知地址供回连探测，当前地址始终排在最前。 */
@@ -1191,7 +1261,11 @@ struct Index {
         fileSize: item.fileSize,
       })
     })
-    this.backgroundTransferService.syncTransferTasks(context, tasks, force).catch((err: Error) => {
+    this.syncTransferLiveView(context)
+    const covered = this.liveViewPresent && tasks.length > 0 && tasks.every((task: BackgroundTransferTaskInfo) =>
+      task.direction === TransferDirection.Sending && this.manuallyStartedLiveViewIds.has(task.id) &&
+      task.state !== TransferState.Waiting)
+    this.backgroundTransferService.syncTransferTasks(context, tasks, force, covered).catch((err: Error) => {
       const message = errorText(err)
       if (message === this.lastBackgroundSyncError) return
       this.lastBackgroundSyncError = message
@@ -1199,6 +1273,57 @@ struct Index {
         this.statusText = message
       })
     })
+  }
+
+  markManualLiveViewTransfer(id: string): void {
+    if (ENABLE_TRANSFER_LIVE_VIEW && this.initializationComplete && this.privacyAccepted) this.manuallyStartedLiveViewIds.add(id)
+  }
+
+  openTransferPage(): void {
+    if (!this.initializationComplete || !this.privacyAccepted) return
+    this.activePage = 'history'
+    AppStorage.setOrCreate<boolean>('hmtransOpenTransfersPending', false)
+  }
+
+  private syncTransferLiveView(context: common.UIAbilityContext): void {
+    if (!ENABLE_TRANSFER_LIVE_VIEW) return
+    // Ignore restored rows on app start and unprompted incoming transfers.
+    const ids = new Set<string>(this.currentTransfers.map((row: TransferListItem) => row.id))
+    const outgoing = this.currentTransfers.filter((row: TransferListItem) =>
+      this.manuallyStartedLiveViewIds.has(row.id) && row.direction === TransferDirection.Sending &&
+      (row.state === TransferState.Preparing || row.state === TransferState.Active ||
+        row.state === TransferState.Verifying))
+    if (outgoing.length === 0 || !this.privacyAccepted) {
+      this.manuallyStartedLiveViewIds.forEach((id: string) => {
+        if (!ids.has(id)) this.manuallyStartedLiveViewIds.delete(id)
+      })
+      this.liveViewSessionId = ''
+      this.transferLiveView.sync(context, undefined, false)
+      return
+    }
+    // Keep completed members in this batch until the capsule closes, so progress
+    // does not jump backwards just because a completed row moved to history.
+    const done = this.historyTransfers.filter((row: TransferListItem) =>
+      row.state === TransferState.Done && this.manuallyStartedLiveViewIds.has(row.id) && !ids.has(row.id))
+    const doneIds = new Set<string>(done.map((row: TransferListItem) => row.id))
+    this.manuallyStartedLiveViewIds.forEach((id: string) => {
+      if (!ids.has(id) && !doneIds.has(id)) this.manuallyStartedLiveViewIds.delete(id)
+    })
+    let sum = 0
+    let weight = 0
+    outgoing.concat(done).forEach((row: TransferListItem) => {
+      const bytes = row.fileSize > 0 && Number.isFinite(row.fileSize) ? row.fileSize : 1
+      const percent = row.state === TransferState.Done ? 100 :
+        (Number.isFinite(row.progress) ? Math.min(99, Math.max(0, row.progress)) : 0)
+      sum += percent * bytes
+      weight += bytes
+    })
+    if (this.liveViewSessionId.length === 0) this.liveViewSessionId = `hmt-${Date.now()}`
+    this.transferLiveView.sync(context, {
+      sessionId: this.liveViewSessionId,
+      direction: TransferLiveViewDirection.SEND,
+      progressPercent: Math.min(99, Math.floor(sum / weight)),
+    }, AppStorage.get<boolean>('hmtransLiveViewForeground') === true)
   }
 
   /** 页面生命周期边界上取不到 UIAbilityContext 时静默跳过，后台同步不能打断传输回调。 */

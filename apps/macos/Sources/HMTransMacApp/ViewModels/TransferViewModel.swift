@@ -79,6 +79,11 @@ final class TransferViewModel {
     var lastLinkProbeRunAt: Date = .distantPast
     /// 每台设备最近一次发起探测的时间，只用于 LINK-* 诊断（不会被成功回调清掉）。
     var lastLinkProbeAttemptAt: [String: Date] = [:]
+    @ObservationIgnored var linkWatches: [String: LinkWatchClient] = [:]
+    @ObservationIgnored var linkWatchTokens: [String: UUID] = [:]
+    @ObservationIgnored var linkWatchAddresses: [String: String] = [:]
+    var linkWatchNegotiated: Set<String> = []
+    var linkWatchIncomingAt: [String: Date] = [:]
     /// 单侧「UDP 回执仍在、TCP 已死」日志的节流时间，避免广播周期刷满文件日志。
     var lastLinkStaleAckLogAt: [String: Date] = [:]
     /// 上一次推给界面的在线集合。时间流逝不是 Observation 的依赖，TTL 到期要靠它显式刷新。
@@ -103,6 +108,12 @@ final class TransferViewModel {
     private var linkWakeObserver: NSObjectProtocol?
     var pruneTask: Task<Void, Never>?
     private var pairingTask: Task<Void, Never>?
+    // Pairing brute-force defense: per-requester attempt tracking
+    var pairingAttempts: [String: (count: Int, firstAt: Date)] = [:]
+    var pairingBlockedUntil: [String: Date] = [:]
+    static let pairingMaxAttempts = 5
+    static let pairingBlockDuration: TimeInterval = 300
+    static let pairingAttemptWindow: TimeInterval = 300
     var receiverRestartTask: Task<Void, Never>?
     var reconnectTasks: [String: Task<Void, Never>] = [:]
     var persistenceTask: Task<Void, Never>?
@@ -182,7 +193,8 @@ final class TransferViewModel {
     /// 丢包就会直接翻转状态，与「对端是否真的可达」没有稳定关系。
     func isLinkAlive(_ deviceID: String) -> Bool {
         guard let aliveAt = linkAliveAt[deviceID] else { return false }
-        guard Date().timeIntervalSince(aliveAt) < Self.linkAliveTTL else { return false }
+        let ttl: TimeInterval = usesLinkWatch(deviceID) ? 6 : Self.linkAliveTTL
+        guard Date().timeIntervalSince(aliveAt) < ttl else { return false }
         return (linkFailureStreak[deviceID] ?? 0) < Self.linkFailureThreshold
     }
 
@@ -212,7 +224,7 @@ final class TransferViewModel {
     /// 对端的 link_ping 打到本机监听端口：对端可达且 TCP 栈正常，据此刷新在线状态。
     /// 本机主动探测超时（高延迟 Wi-Fi、对端忙）时，这条入站证据能阻止状态反复翻转。
     func markPeerLinkAlive(_ deviceID: String) {
-        guard !deviceID.isEmpty else { return }
+        guard !deviceID.isEmpty, !usesLinkWatch(deviceID) else { return }
         if let device = nearbyDevices.first(where: { $0.deviceId == deviceID }) {
             markLinkAlive(device)
             publishLinkStateIfNeeded()
@@ -242,10 +254,11 @@ final class TransferViewModel {
         updated.remove(deviceID)
         connectedDeviceIDs = updated
         nearbyDevices = nearbyDevices
-        status = "\(device.deviceName) 连接已断开，正在自动重连"
+        status = "\(device.deviceName) 已离线"
     }
 
     func markDeviceConfirmed(_ deviceID: String) {
+        guard !usesLinkWatch(deviceID) else { return }
         confirmedDeviceLastSeenAt[deviceID] = Date()
         // UDP 回执只是旁证，不能单独给保活续命：链路已死时手机仍会持续广播，
         // Mac 若无条件续期就会单侧停在「已连接」，而手机因探测失败显示「已配对 · 点击重新连接」。
@@ -274,7 +287,7 @@ final class TransferViewModel {
     /// 纯端口探测不再作为依据：端口可连不代表对端接收服务还在应答。
     func confirmByTCPFallback(_ device: DeviceInfo) {
         guard TrustedDevicesStore.matches(device.deviceId, fingerprint: device.identityFingerprint),
-              !isBidirectionallyConnected(device),
+              !usesLinkWatch(device.deviceId), !isBidirectionallyConnected(device),
               !tcpProbeInFlight.contains(device.deviceId) else { return }
         let now = Date()
         if let last = lastTcpProbeAt[device.deviceId], now.timeIntervalSince(last) < 10 { return }
@@ -297,7 +310,7 @@ final class TransferViewModel {
             await MainActor.run {
                 guard let self else { return }
                 self.tcpProbeInFlight.remove(deviceID)
-                guard reachable else { return }
+                guard reachable, !self.usesLinkWatch(deviceID) else { return }
                 self.markLinkAlive(device)
                 if self.host == host { self.status = "已连接：\(deviceName)" }
                 logFlow("MAC-LINK-FALLBACK-CONFIRMED", "deviceId=\(deviceID)|host=\(host):\(port)")
@@ -403,6 +416,7 @@ final class TransferViewModel {
         if let linkKeepaliveActivity {
             ProcessInfo.processInfo.endActivity(linkKeepaliveActivity)
         }
+        linkWatches.values.forEach { $0.cancel() }
         pruneTask?.cancel()
         linkProbeTask?.cancel()
         linkProbeTask = nil
@@ -798,7 +812,7 @@ final class TransferViewModel {
         cancelled.state = .cancelled
         cancelled.detail = "用户取消"
         cancelled.updatedAt = Date()
-        historyTransfers.insert(cancelled, at: 0)
+        appendHistory(cancelled)
         if deletePartial { deleteRecoverableArtifacts(for: cancelled) }
         syncBackgroundActivity()
         persistTransfers()
@@ -1022,6 +1036,11 @@ final class TransferViewModel {
     /// 只清理本机信任与在线确认；远端请求走此路径时不会再次回送解除配对。
     private func forgetDeviceLocally(deviceID: String, deviceName: String, address: String?) {
         TrustedDevicesStore.remove(deviceID)
+        linkWatchTokens.removeValue(forKey: deviceID)
+        linkWatches.removeValue(forKey: deviceID)?.cancel()
+        linkWatchAddresses.removeValue(forKey: deviceID)
+        linkWatchNegotiated.remove(deviceID)
+        linkWatchIncomingAt.removeValue(forKey: deviceID)
         store.removeDevice(id: deviceID)
         persistedDevices.removeAll { $0.id == deviceID }
         confirmedDeviceLastSeenAt.removeValue(forKey: deviceID)
@@ -1049,10 +1068,18 @@ final class TransferViewModel {
             status = "设备信任已失效，需要重新配对"
             return
         }
+        guard hasVerifiedPeerPresence(device.id) else {
+            status = "\(device.name) 已离线，打开对方 HM互传后会自动连接"
+            return
+        }
         if !receiverRunning {
             scheduleReceiverRecovery(after: .milliseconds(100))
         }
-        scheduleReconnectProbes(for: device, restartDiscovery: true, showProgress: true)
+        if usesLinkWatch(device.id) {
+            reconnectWatchedDevice(device)
+        } else {
+            scheduleReconnectProbes(for: device, restartDiscovery: true, showProgress: true)
+        }
     }
 
     private static let reconnectProbeDelays: [Duration] = [
@@ -1231,6 +1258,15 @@ final class TransferViewModel {
         receiver.setTreeEntrySecretProvider { meta in
             TrustedDevicesStore.sharedSecret(for: meta.senderDeviceId)
         }
+        receiver.setLinkWatchAuthentication { peerID in
+            TrustedDevicesStore.sharedSecret(for: peerID)
+        } onPresence: { [weak self] peerID, online in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if online { self.linkWatchIncomingAt[peerID] = Date() }
+                else { self.linkWatchIncomingAt.removeValue(forKey: peerID) }
+            }
+        }
         receiver.setLinkPingObserver { [weak self] peerDeviceID in
             Task { @MainActor [weak self] in
                 self?.markPeerLinkAlive(peerDeviceID)
@@ -1243,12 +1279,47 @@ final class TransferViewModel {
                 outputDirectory: receiveDirectory,
                 onPairingRequest: { [self] request in
                     evaluateOnMain(timeout: 5, fallback: nil as PairingAuthorization?) {
+                        // Rate limit pairing attempts per requester to prevent 6-digit brute force.
+                        let requesterID = request.requesterDeviceId
+                        if let blocked = self.pairingBlockedUntil[requesterID], Date() < blocked {
+                            return nil
+                        }
+                        // Clean expired window
+                        if let entry = self.pairingAttempts[requesterID],
+                           Date().timeIntervalSince(entry.firstAt) > Self.pairingAttemptWindow {
+                            self.pairingAttempts.removeValue(forKey: requesterID)
+                            self.pairingBlockedUntil.removeValue(forKey: requesterID)
+                        }
+                        if let entry = self.pairingAttempts[requesterID], entry.count >= Self.pairingMaxAttempts {
+                            self.pairingBlockedUntil[requesterID] = Date().addingTimeInterval(Self.pairingBlockDuration)
+                            self.pairingAttempts.removeValue(forKey: requesterID)
+                            return nil
+                        }
                         guard self.pairingSeconds > 0,
                               request.targetDeviceId == self.deviceId,
                               request.targetFingerprint == self.identityFingerprint,
-                              !request.requesterFingerprint.isEmpty
-                        else { return nil }
+                              !request.requesterFingerprint.isEmpty,
+                              request.requesterFingerprint.count <= 128,
+                              request.requesterDeviceId.count <= 128,
+                              request.requesterName.count <= 256,
+                              request.requesterIP.count <= 64
+                        else {
+                            // Count invalid requests toward rate limit
+                            var e = self.pairingAttempts[requesterID] ?? (0, Date())
+                            e.count += 1
+                            self.pairingAttempts[requesterID] = e
+                            return nil
+                        }
                         let code = self.pairingCode
+                        // Count this pairing attempt before issuing challenge.
+                        var attempt = self.pairingAttempts[requesterID] ?? (0, Date())
+                        attempt.count += 1
+                        self.pairingAttempts[requesterID] = attempt
+                        if attempt.count >= Self.pairingMaxAttempts {
+                            self.pairingBlockedUntil[requesterID] = Date().addingTimeInterval(Self.pairingBlockDuration)
+                            self.pairingAttempts.removeValue(forKey: requesterID)
+                            return nil
+                        }
                         let device = DeviceInfo(
                             deviceName: request.requesterName,
                             platform: request.requesterPlatform,
@@ -1267,6 +1338,9 @@ final class TransferViewModel {
                             )
                             DispatchQueue.main.async {
                                 guard let self else { return }
+                                // Successful pairing resets rate-limit counters.
+                                self.pairingAttempts.removeValue(forKey: request.requesterDeviceId)
+                                self.pairingBlockedUntil.removeValue(forKey: request.requesterDeviceId)
                                 self.deviceLastSeenAt[device.deviceId] = Date()
                                 self.mergeDiscoveredDevice(device)
                                 self.useDevice(device)

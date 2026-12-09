@@ -1,5 +1,7 @@
 {
   "color": [
+    { "name": "popup_surface", "value": "#30343C" },
+    { "name": "popup_scrim", "value": "#A6000000" },
     {
       "name": "start_window_background",
       "value": "#FFFFFF"
@@ -59,6 +61,30 @@
     {
       "name": "state_paired_border",
       "value": "#315E86"
+    },
+    {
+      "name": "device_offline_text",
+      "value": "#A3A3A3"
+    },
+    {
+      "name": "device_offline_surface",
+      "value": "#272727"
+    },
+    {
+      "name": "device_offline_border",
+      "value": "#474747"
+    },
+    {
+      "name": "device_reachable_text",
+      "value": "#F1C46A"
+    },
+    {
+      "name": "device_reachable_surface",
+      "value": "#3B3020"
+    },
+    {
+      "name": "device_reachable_border",
+      "value": "#705732"
     },
     {
       "name": "scrim",
