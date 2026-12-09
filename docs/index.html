@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>HM互传 - Mac 与 HarmonyOS 局域网互传与投屏</title>
-    <meta name="description" content="HM互传面向 macOS 和 HarmonyOS MatePad，提供同一 Wi-Fi 下的原文件互传与 MatePad 到 Mac 的本地加密投屏，不经过云端。">
+    <meta name="description" content="HM互传面向 Mac 和 HarmonyOS 手机、平板，提供同一 Wi-Fi 下的原文件互传与 HarmonyOS 设备到 Mac 的本地加密投屏，不经过云端。">
     <link rel="icon" type="image/png" sizes="192x192" href="site-assets/favicon.png?v=20261209-1">
     <link rel="apple-touch-icon" href="site-assets/favicon.png?v=20261209-1">
     <link rel="preload" as="image" href="site-assets/favicon.png?v=20261209-1" fetchpriority="high">
@@ -42,7 +42,7 @@
         <div class="hero-copy">
           <p class="eyebrow">macOS 与 HarmonyOS 的原文件互传和本地投屏工具</p>
           <h1>HM互传</h1>
-          <p class="lead">同一 Wi-Fi 下，Mac 和 MatePad 直接发现、直接发送原文件；MatePad 还可把系统授权的实时画面加密投放到 Mac。不上传云端，不依赖跨生态账号。</p>
+          <p class="lead">同一 Wi-Fi 下，Mac 和 HarmonyOS 手机、平板可以直接发现并互传原文件；HarmonyOS 设备经系统授权后，还可以把实时画面加密投放到 Mac。不上传云端，不依赖跨生态账号。</p>
           <div class="hero-actions">
             <a class="button primary" href="https://github.com/LanceC417/HMTrans/releases/latest/download/HMTrans.dmg">下载 Mac 版</a>
             <a class="button secondary" href="https://github.com/LanceC417/HMTrans/releases">GitHub 下载页</a>
@@ -62,7 +62,7 @@
           </div>
           <div class="device device-pad">
             <img src="site-assets/device-matepad.png" alt="" width="96" height="96" fetchpriority="high">
-            <span>MatePad</span>
+            <span>HarmonyOS 设备</span>
           </div>
           <div class="app-badge">
             <img src="site-assets/favicon.png?v=20261209-1" alt="" width="192" height="192" fetchpriority="high">
@@ -88,7 +88,7 @@
       <section id="features" class="section">
         <div class="section-heading">
           <p class="eyebrow">为什么做它</p>
-          <h2>让 Mac 和 MatePad 稳定互传原文件，也能本地投屏</h2>
+          <h2>让 Mac 和 HarmonyOS 设备互传原文件，也能本地投屏</h2>
         </div>
         <div class="feature-grid">
           <article class="feature-card">
@@ -124,7 +124,7 @@
           <article class="feature-card">
             <div class="feature-icon">07</div>
             <h3>本地加密投屏</h3>
-            <p>MatePad 每次经系统录屏授权后发送 H.264 画面，Mac 使用 VideoToolbox 解码；画面不写入文件或历史。</p>
+            <p>HarmonyOS 设备每次经系统录屏授权后发送 H.264 画面，Mac 使用 VideoToolbox 解码；画面不写入文件或历史。</p>
           </article>
         </div>
       </section>
@@ -132,8 +132,8 @@
       <section id="platforms" class="section split-section">
         <div class="platform-copy">
           <p class="eyebrow">支持平台</p>
-          <h2>为桌面和 MatePad 工作流设计</h2>
-          <p>HM互传优先服务个人设备之间的高频文件流转与本地演示：Mac 上拖拽或选择文件，MatePad 上接收后继续编辑；需要展示时，由 MatePad 主动把实时画面投放到 Mac。</p>
+          <h2>支持 Mac、HarmonyOS 手机和平板</h2>
+          <p>HM互传优先服务个人设备之间的高频文件流转与本地演示：Mac 上拖拽或选择文件，在 HarmonyOS 手机或平板上接收和查看；需要展示时，可由 HarmonyOS 设备主动投屏到 Mac。</p>
         </div>
         <div class="platform-list" aria-label="平台能力">
           <div class="platform-row">
@@ -147,7 +147,7 @@
             <img src="site-assets/device-matepad.png" alt="" width="96" height="96" loading="lazy" decoding="async">
             <div>
               <h3>HarmonyOS</h3>
-              <p>项目支持 HarmonyOS 6.1 及以上；应用市场可用设备以市场显示为准。通过系统文件选择器选取文件，投屏须经系统录屏授权。</p>
+              <p>项目支持 HarmonyOS 6.1 及以上的手机和平板；应用市场可用设备以市场显示为准。通过系统文件选择器选取文件，投屏须经系统录屏授权。</p>
             </div>
           </div>
         </div>
@@ -210,7 +210,7 @@
           </article>
           <article class="roadmap-item active">
             <span>v0.3</span>
-            <h3>MatePad 单向投屏到 Mac</h3>
+            <h3>HarmonyOS 设备单向投屏到 Mac</h3>
             <p>新增系统授权录屏、H.264 硬件编码、加密媒体链路、Mac 硬件解码、双路接收和投屏网络测试；Mac 在 Wi-Fi 切换后会自动重建局域网服务。</p>
           </article>
           <article class="roadmap-item active">
@@ -225,7 +225,7 @@
           </article>
           <article class="roadmap-item active">
             <span>v0.3.5 · 投屏</span>
-            <h3>MatePad 单向投屏到 Mac</h3>
+            <h3>HarmonyOS 设备单向投屏到 Mac</h3>
             <p>Mac 原生标题栏保留置顶和停止，系统窗口控件负责全屏。此版不支持 Mac 反向投屏、远程操控或鸿蒙顶部实况胶囊。</p>
           </article>
         </div>
