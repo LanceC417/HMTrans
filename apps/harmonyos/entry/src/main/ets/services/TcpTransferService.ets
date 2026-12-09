@@ -37,6 +37,7 @@ import {
 } from '../common/Protocol'
 import { fileNameFromUri } from '../common/Formatters'
 import { fileSize, sha256FileAsync } from './FileHashService'
+import { TreeByteQueue } from './TreeByteQueue'
 import { errorText } from '../common/ErrorText'
 import { basenameForLog, logError, logFlow, logWarn } from '../common/TransferLog'
 import { withTimeout } from '../common/AsyncTimeout'
@@ -189,60 +190,6 @@ export interface PairingRequestOutcome {
 
 interface MessageEnvelope {
   type: string
-}
-
-/**
- * 目录树接收用的字节队列。
- * 现有接收链路通过 messageTail 串行消费消息，目录树接收需要「按声明长度精确读取」，
- * 若在同一条链里 await 后续分片会死锁；因此树模式下的分片同步入队，由独立协程消费。
- */
-class TreeByteQueue {
-  private chunks: Array<ArrayBuffer> = []
-  private waiters: Array<(chunk: ArrayBuffer | undefined) => void> = []
-  private failure?: Error
-  private finished: boolean = false
-
-  push(chunk: ArrayBuffer): void {
-    if (this.finished) return
-    // socket 层的接收缓冲会被后续消息原地复用：无论立刻交给等待者还是排队，
-    // 都必须持有拷贝。旧实现在有等待者时直接传原 buffer，消费者异步落盘时
-    // 内容可能已被下一帧覆盖——表现就是随机的「目录树条目校验失败」。
-    const copy = chunk.slice(0)
-    const waiter = this.waiters.shift()
-    if (waiter) {
-      waiter(copy)
-      return
-    }
-    this.chunks.push(copy)
-  }
-
-  fail(error: Error): void {
-    if (this.finished) return
-    this.failure = error
-    this.finished = true
-    const pending = this.waiters
-    this.waiters = []
-    pending.forEach((resolve: (chunk: ArrayBuffer | undefined) => void) => resolve(undefined))
-  }
-
-  close(): void {
-    if (this.finished) return
-    this.finished = true
-    const pending = this.waiters
-    this.waiters = []
-    pending.forEach((resolve: (chunk: ArrayBuffer | undefined) => void) => resolve(undefined))
-  }
-
-  async next(): Promise<ArrayBuffer | undefined> {
-    if (this.chunks.length > 0) return this.chunks.shift()
-    if (this.finished) {
-      if (this.failure) throw this.failure
-      return undefined
-    }
-    return await new Promise<ArrayBuffer | undefined>((resolve) => {
-      this.waiters.push(resolve)
-    })
-  }
 }
 
 class LineReader {
@@ -1671,15 +1618,10 @@ export class TcpTransferService {
     const result = new Uint8Array(count)
     let filled = 0
     while (filled < count) {
-      const chunk = await queue.next()
+      const chunk = await queue.next(count - filled)
       if (chunk === undefined) throw new Error('目录树清单读取中断')
-      const take = Math.min(chunk.byteLength, count - filled)
-      result.set(new Uint8Array(chunk, 0, take), filled)
-      filled += take
-      // 多读的部分必须退回队列，否则后续条目会丢字节。
-      if (take < chunk.byteLength) {
-        queue.push(chunk.slice(take))
-      }
+      result.set(new Uint8Array(chunk), filled)
+      filled += chunk.byteLength
     }
     return result.buffer
   }
@@ -1691,11 +1633,10 @@ export class TcpTransferService {
     let written = 0
     try {
       while (written < size) {
-        const chunk = await queue.next()
+        const chunk = await queue.next(size - written)
         if (chunk === undefined) throw new Error('目录树条目读取中断')
-        const take = Math.min(chunk.byteLength, size - written)
         // 官方文档规定 writeSync 返回实际写入长度且可能小于请求长度，必须按返回值补写剩余字节。
-        let piece: ArrayBuffer = take === chunk.byteLength ? chunk : chunk.slice(0, take)
+        let piece: ArrayBuffer = chunk
         while (piece.byteLength > 0) {
           const bytesWritten = fs.writeSync(file.fd, piece)
           if (bytesWritten <= 0) {
@@ -1703,11 +1644,8 @@ export class TcpTransferService {
           }
           piece = piece.slice(bytesWritten)
         }
-        written += take
+        written += chunk.byteLength
         onProgress(written)
-        if (take < chunk.byteLength) {
-          queue.push(chunk.slice(take))
-        }
       }
     } finally {
       try { fs.closeSync(file) } catch (_) {}
