@@ -136,14 +136,20 @@ void OnCaptureState(OH_AVScreenCapture *, OH_AVScreenCaptureStateCode state, voi
     OH_LOG_Print(LOG_APP, LOG_INFO, CAST_LOG_DOMAIN, CAST_LOG_TAG,
         "capture state changed: %{public}d", static_cast<int32_t>(state));
     switch (state) {
-    case OH_SCREEN_CAPTURE_STATE_CANCELED:
     case OH_SCREEN_CAPTURE_STATE_STOPPED_BY_USER:
+        gCapturing.store(false);
+        PublishState(static_cast<int32_t>(state), "screen_capture_stopped_by_user");
+        return;
+    case OH_SCREEN_CAPTURE_STATE_CANCELED:
+        gCapturing.store(false);
+        PublishState(static_cast<int32_t>(state), "screen_capture_canceled");
+        return;
     case OH_SCREEN_CAPTURE_STATE_INTERRUPTED_BY_OTHER:
     case OH_SCREEN_CAPTURE_STATE_STOPPED_BY_CALL:
     case OH_SCREEN_CAPTURE_STATE_STOPPED_BY_USER_SWITCHES:
         gCapturing.store(false);
         // 使用独立的负值区间表示系统主动终止，避免与系统原始状态码混淆。
-        PublishState(-1000 - static_cast<int32_t>(state), "screen_capture_ended_by_system");
+        PublishState(-1000 - static_cast<int32_t>(state), "screen_capture_interrupted");
         return;
     default:
         // 麦克风和隐私场景的状态变化不会终止无声视频采集。

@@ -1,5 +1,11 @@
 {
   "color": [
+    { "name": "popup_content_surface", "value": "#414B59" },
+    { "name": "popup_accent_content_surface", "value": "#334C68" },
+    { "name": "popup_content_border", "value": "#748398" },
+    { "name": "popup_accent_content_border", "value": "#6E8CAD" },
+    { "name": "popup_content_secondary_text", "value": "#B6C0CC" },
+    { "name": "popup_selected_text", "value": "#101D2D" },
     { "name": "popup_surface", "value": "#30343C" },
     { "name": "popup_scrim", "value": "#A6000000" },
     {

@@ -46,6 +46,8 @@ const LINK_PROBE_RESUME_GAP_MS: number = LINK_PROBE_INTERVAL_MS * 4
 
 interface PeerLinkWatch {
   handle?: LinkWatchHandle
+  target: DeviceInfo
+  confirmed: boolean
 }
 
 /** 在页面之外管理接收、发现、在线状态与配对决策。 */
@@ -59,6 +61,7 @@ export class PadNetworkController {
   private linkLeaseTimers: Map<string, number> = new Map()
   private watchRetryAt: Map<string, number> = new Map()
   private watchTargetIndex: Map<string, number> = new Map()
+  private lastVerifiedDiscoveryEndpoint: Map<string, string> = new Map()
   private reconnectTimers: Map<string, number> = new Map()
   private tcpProbeInFlight: Map<string, boolean> = new Map()
   private lastTcpProbeAt: Map<string, number> = new Map()
@@ -207,9 +210,14 @@ export class PadNetworkController {
             if (linked) this.armLinkLeaseExpiry(linked)
           }
           const hadPresence = this.host.watchReachableDeviceIds.indexOf(deviceId) >= 0
+          const verifiedPresence = present && this.host.isTrusted(deviceId)
           const reachable = this.host.watchReachableDeviceIds.filter((id: string) => id !== deviceId)
-          this.host.watchReachableDeviceIds = present && this.host.isTrusted(deviceId) ?
-            reachable.concat([deviceId]) : reachable
+          this.host.watchReachableDeviceIds = verifiedPresence ? reachable.concat([deviceId]) : reachable
+          if (verifiedPresence && !hadPresence && !this.peerWatches.has(deviceId)) {
+            // An authenticated incoming Watch is an event to attempt the opposite direction, not a connected label.
+            this.watchRetryAt.delete(deviceId)
+            this.ensurePeerWatch(deviceId)
+          }
           if (!present && hadPresence && !this.isLinkAlive(deviceId) &&
             (this.host.selectedDeviceId === deviceId || this.host.selectedDeviceId.length === 0)) {
             const device = this.host.persistedDevice(deviceId)
@@ -363,8 +371,9 @@ export class PadNetworkController {
               'PAIR-IDENTITY-CHANGED', 'stored fingerprint mismatch'
             ).catch(() => {})
           }
-          if (this.host.identityMatches(device.deviceId, device.identityFingerprint) && this.usesLinkWatch(device.deviceId) &&
-            !supportsLinkWatch(device)) {
+          const verifiedPeer = this.host.isTrusted(device.deviceId) &&
+            this.host.identityMatches(device.deviceId, device.identityFingerprint)
+          if (verifiedPeer && this.usesLinkWatch(device.deviceId) && !supportsLinkWatch(device)) {
             // 缺字段的发现或探测回执不得擦掉已保存的连续保活能力。
             device.transferCapabilities = (device.transferCapabilities ?? []).concat([LINK_WATCH_CAPABILITY])
           }
@@ -372,20 +381,20 @@ export class PadNetworkController {
           if (device.acknowledgedDeviceId === this.host.deviceId) {
             this.host.confirmedDeviceLastSeenAt.set(device.deviceId, Date.now())
             logFlow('DISC-CONFIRMED', `deviceId=${device.deviceId}|ip=${device.ip}`)
-          } else if (this.host.isTrusted(device.deviceId) &&
-            this.host.identityMatches(device.deviceId, device.identityFingerprint)) {
-            this.confirmByTcpFallback(device)
           }
           const filtered = this.host.nearbyDevices.filter((item: DeviceInfo) => item.deviceId !== device.deviceId)
           filtered.push(device)
           filtered.sort((left: DeviceInfo, right: DeviceInfo) => left.deviceName.localeCompare(right.deviceName))
           this.host.nearbyDevices = filtered
 
-          if (this.host.isTrusted(device.deviceId)) {
+          if (verifiedPeer) {
             this.host.rememberDevice(device).catch(() => {})
             if (supportsLinkWatch(device)) {
               this.armLinkLeaseExpiry(device)
-              this.ensurePeerWatch(device.deviceId)
+              this.connectFromVerifiedDiscovery(device)
+            } else if (!this.isLinkAlive(device.deviceId)) {
+              // 对端是否 ack 了 UDP 不改变它只是发现线索的事实，立即走应用层校验。
+              this.confirmByTcpFallback(device)
             }
           }
 
@@ -663,7 +672,28 @@ export class PadNetworkController {
     if (this.watchVerifiedPeers.has(deviceId)) return true
     const discovered = this.host.nearbyDevices.find((row: DeviceInfo) => row.deviceId === deviceId)
     const saved = this.host.persistedDevice(deviceId)
-    return (!!discovered && supportsLinkWatch(discovered)) || (!!saved && supportsLinkWatch(saved))
+    return (!!discovered && this.host.identityMatches(deviceId, discovered.identityFingerprint) &&
+      supportsLinkWatch(discovered)) || (!!saved && supportsLinkWatch(saved))
+  }
+
+  /** 首次发现或地址变化时，已验证的当前地址可抢占还未建立的旧地址拨号。 */
+  private connectFromVerifiedDiscovery(device: DeviceInfo): void {
+    const id = device.deviceId
+    const endpoint = `${device.ip}:${device.port}`
+    const changed = this.lastVerifiedDiscoveryEndpoint.get(id) !== endpoint
+    if (changed) {
+      this.lastVerifiedDiscoveryEndpoint.set(id, endpoint)
+      const watch = this.peerWatches.get(id)
+      if (watch && !watch.confirmed &&
+        (watch.target.ip !== device.ip || watch.target.port !== device.port)) {
+        this.cancelPeerWatch(id)
+      }
+      if (!this.peerWatches.has(id)) {
+        this.watchRetryAt.delete(id)
+        this.watchTargetIndex.delete(id)
+      }
+    }
+    this.ensurePeerWatch(id)
   }
 
   /** Watch ACK 是新客户端唯一的在线依据；历史地址只在无法连接当前地址时轮换。 */
@@ -675,37 +705,55 @@ export class PadNetworkController {
     if (!secret || secret.length !== 64 || targets.length === 0) return
     const index = (this.watchTargetIndex.get(deviceId) ?? 0) % targets.length
     const target = targets[index]
-    const watch: PeerLinkWatch = {}
+    const watch: PeerLinkWatch = { target, confirmed: false }
     this.peerWatches.set(deviceId, watch)
-    watch.handle = this.host.transferService.startLinkWatch(target.ip, target.port, this.host.deviceId, deviceId, secret, {
-      onConfirmed: () => {
-        if (this.peerWatches.get(deviceId) !== watch) return
-        if (!this.host.isTrusted(deviceId) || this.host.trustedSharedSecrets.get(deviceId) !== secret) {
-          this.cancelPeerWatch(deviceId)
-          return
-        }
-        this.watchVerifiedPeers.add(deviceId)
-        this.watchTargetIndex.delete(deviceId)
-        this.markLinkAlive(target)
-        this.refreshLinkStateUiIfChanged()
-      },
-      onClosed: (confirmed: boolean) => {
-        if (this.peerWatches.get(deviceId) !== watch) return
-        this.peerWatches.delete(deviceId)
-        this.watchRetryAt.set(deviceId, Date.now() + 1000)
-        this.watchTargetIndex.set(deviceId, confirmed ? 0 : (index + 1) % targets.length)
-        if (confirmed || this.linkAliveAt.has(deviceId)) this.markDeviceOffline(target)
-        else if (this.host.watchReachableDeviceIds.indexOf(deviceId) >= 0 &&
-          (this.host.selectedDeviceId === deviceId || this.host.selectedDeviceId.length === 0)) {
-          this.host.statusText = `${target.deviceName} 已在线，暂未建立连接`
-        }
-      },
-    })
+    this.setWatchConnecting(deviceId, true)
+    try {
+      watch.handle = this.host.transferService.startLinkWatch(target.ip, target.port, this.host.deviceId, deviceId, secret, {
+        onConfirmed: () => {
+          if (this.peerWatches.get(deviceId) !== watch) return
+          if (!this.host.isTrusted(deviceId) || this.host.trustedSharedSecrets.get(deviceId) !== secret) {
+            this.cancelPeerWatch(deviceId)
+            return
+          }
+          watch.confirmed = true
+          this.setWatchConnecting(deviceId, false)
+          this.watchVerifiedPeers.add(deviceId)
+          this.watchTargetIndex.delete(deviceId)
+          this.markLinkAlive(target)
+          this.refreshLinkStateUiIfChanged()
+        },
+        onClosed: (confirmed: boolean) => {
+          if (this.peerWatches.get(deviceId) !== watch) return
+          this.peerWatches.delete(deviceId)
+          this.setWatchConnecting(deviceId, false)
+          this.watchRetryAt.set(deviceId, Date.now() + 1000)
+          this.watchTargetIndex.set(deviceId, confirmed ? 0 : (index + 1) % targets.length)
+          if (confirmed || this.linkAliveAt.has(deviceId)) this.markDeviceOffline(target)
+          else if (this.host.watchReachableDeviceIds.indexOf(deviceId) >= 0 &&
+            (this.host.selectedDeviceId === deviceId || this.host.selectedDeviceId.length === 0)) {
+            this.host.statusText = `${target.deviceName} 已在线，暂未建立连接`
+          }
+        },
+      })
+    } catch (_) {
+      this.cancelPeerWatch(deviceId)
+      this.watchRetryAt.set(deviceId, Date.now() + 1000)
+    }
+  }
+
+  private setWatchConnecting(deviceId: string, connecting: boolean): void {
+    const pending = this.host.watchConnectingDeviceIds
+    const has = pending.indexOf(deviceId) >= 0
+    if (connecting === has) return
+    this.host.watchConnectingDeviceIds = connecting
+      ? pending.concat([deviceId]) : pending.filter((id: string) => id !== deviceId)
   }
 
   private cancelPeerWatch(deviceId: string): void {
     const watch = this.peerWatches.get(deviceId)
     this.peerWatches.delete(deviceId)
+    this.setWatchConnecting(deviceId, false)
     this.watchRetryAt.delete(deviceId)
     this.watchTargetIndex.delete(deviceId)
     watch?.handle?.cancel()
@@ -714,8 +762,10 @@ export class PadNetworkController {
   private cancelPeerWatches(): void {
     this.peerWatches.forEach((watch: PeerLinkWatch) => watch.handle?.cancel())
     this.peerWatches.clear()
+    this.host.watchConnectingDeviceIds = []
     this.watchRetryAt.clear()
     this.watchTargetIndex.clear()
+    this.lastVerifiedDiscoveryEndpoint.clear()
   }
 
   private markDeviceOffline(device: DeviceInfo): void {
@@ -823,7 +873,8 @@ export class PadNetworkController {
       seen.push(device.ip)
       result.push(device)
     }
-    append(this.host.nearbyDevices.find((item: DeviceInfo) => item.deviceId === deviceId))
+    append(this.host.nearbyDevices.find((item: DeviceInfo) => item.deviceId === deviceId &&
+      this.host.identityMatches(deviceId, item.identityFingerprint)))
     const stored = this.host.persistedDevice(deviceId)
     if (stored) {
       append(stored)
@@ -1068,6 +1119,7 @@ export class PadNetworkController {
     this.linkLeaseTimers.delete(deviceId)
     this.watchVerifiedPeers.delete(deviceId)
     this.cancelPeerWatch(deviceId)
+    this.lastVerifiedDiscoveryEndpoint.delete(deviceId)
     this.linkProbeTokens.delete(deviceId)
     this.linkAliveAt.delete(deviceId)
     this.linkFailureStreak.delete(deviceId)
@@ -1171,6 +1223,7 @@ export class PadNetworkController {
   /** 仅在对端通过另一条已认证的 Watch 主动联络本机时提供手动重连。 */
   reconnectReachableDevice(device: DeviceInfo): void {
     if (!this.host.discoveryEnabled || this.isLinkAlive(device.deviceId) ||
+      this.host.watchConnectingDeviceIds.indexOf(device.deviceId) >= 0 ||
       this.host.watchReachableDeviceIds.indexOf(device.deviceId) < 0) return
     this.cancelPeerWatch(device.deviceId)
     this.host.statusText = `正在连接：${device.deviceName}`

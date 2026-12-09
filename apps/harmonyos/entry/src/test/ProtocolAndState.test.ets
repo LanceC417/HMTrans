@@ -11,7 +11,7 @@ import { DropUriService } from '../main/ets/services/DropUriService'
 import { OutgoingTransferCallbacks, OutgoingTransferCoordinator, OutgoingIdentity } from '../main/ets/services/OutgoingTransferCoordinator'
 import { ReceiveDirectoryAccess, ReceiveDirectoryService } from '../main/ets/services/ReceiveDirectoryService'
 import { StagingStorageService } from '../main/ets/services/StagingStorageService'
-import { sendTransferAcknowledgement, SendFileOptions, TcpTransferService } from '../main/ets/services/TcpTransferService'
+import { LinkWatchCallbacks, LinkWatchHandle, sendTransferAcknowledgement, SendFileOptions, TcpTransferService, TransferCallbacks } from '../main/ets/services/TcpTransferService'
 import {
   TreeSource,
   TreeSourceEntry,
@@ -199,6 +199,32 @@ class RecordingNetworkDiscovery extends DiscoveryService {
   }
 }
 
+class RecordingAutoConnectTransfer extends TcpTransferService {
+  candidates: Array<string> = []
+  legacyCandidates: Array<string> = []
+  watches: Array<LinkWatchCallbacks> = []
+  cancelled: number = 0
+  receiverCallbacks?: TransferCallbacks
+
+  override async startReceiver(_context: common.UIAbilityContext, _port: number,
+    callbacks: TransferCallbacks, _receiveDirectory?: string): Promise<void> {
+    this.receiverCallbacks = callbacks
+  }
+
+  override startLinkWatch(host: string, port: number, _requester: string, _target: string, _secret: string,
+    callbacks: LinkWatchCallbacks): LinkWatchHandle {
+    this.candidates.push(`${host}:${port}`)
+    this.watches.push(callbacks)
+    return { cancel: (): void => { this.cancelled += 1 } }
+  }
+
+  override async linkPing(host: string, port: number, _requester: string, _target: string,
+    _timeout: number = 0): Promise<boolean> {
+    this.legacyCandidates.push(`${host}:${port}`)
+    return false
+  }
+}
+
 class NetworkTestHost implements PadNetworkHost {
   transferService: TcpTransferService = new TcpTransferService()
   transferStore: TransferStore = new TransferStore()
@@ -232,6 +258,7 @@ class NetworkTestHost implements PadNetworkHost {
   trustedDeviceIds: Array<string> = ['mac-id']
   reconnectingDeviceIds: Array<string> = []
   watchReachableDeviceIds: Array<string> = []
+  watchConnectingDeviceIds: Array<string> = []
   currentTransfers: Array<TransferListItem> = []
   pairingCode: string = ''
   pairingSeconds: number = 0
@@ -670,6 +697,69 @@ export default function protocolAndStateTest(): void {
       expect(discovery.probes.length >= 4).assertTrue()
       expect(discovery.probes.slice(0, 4).join(',')).assertEqual('192.0.2.10,192.0.2.11,192.0.2.10,192.0.2.11')
       await new Promise<void>((resolve) => setTimeout(resolve, 5600))
+    })
+
+    it('starts Watch immediately on a verified discovery without requiring a card tap', 0, async () => {
+      const discovery = new RecordingNetworkDiscovery()
+      const host = createNetworkTestHost()
+      const transport = new RecordingAutoConnectTransfer()
+      host.transferService = transport
+      host.trustedSharedSecrets.set('mac-id', 'a'.repeat(64))
+      const controller = new NetworkTestController(host, [discovery])
+      await controller.startDiscovery()
+
+      const first = createDeviceInfo('Mac', 51888, 'mac-id', '192.0.2.10', 'macOS', '26', 'mac-fingerprint')
+      first.transferCapabilities = ['link-watch-v1']
+      first.acknowledgedDeviceId = 'pad-id'
+      discovery.emit(first)
+      expect(transport.candidates.join(',')).assertEqual('192.0.2.10:51888')
+      expect(controller.isBidirectionallyAlive('mac-id')).assertFalse()
+
+      const fresh = createDeviceInfo('Mac', 51889, 'mac-id', '192.0.2.25', 'macOS', '26', 'mac-fingerprint')
+      fresh.transferCapabilities = ['link-watch-v1']
+      discovery.emit(fresh)
+      discovery.emit(fresh)
+      expect(transport.cancelled).assertEqual(1)
+      expect(transport.candidates.join(',')).assertEqual('192.0.2.10:51888,192.0.2.25:51889')
+      transport.watches[0].onConfirmed()
+      expect(controller.isBidirectionallyAlive('mac-id')).assertFalse()
+      transport.watches[1].onConfirmed()
+      expect(controller.isBidirectionallyAlive('mac-id')).assertTrue()
+      await controller.stopDiscovery()
+    })
+
+    it('responds to authenticated inbound Watch with one outbound attempt, not an online label', 0, async () => {
+      const host = createNetworkTestHost()
+      const transport = new RecordingAutoConnectTransfer()
+      host.transferService = transport
+      host.trustedSharedSecrets.set('mac-id', 'a'.repeat(64))
+      const controller = new NetworkTestController(host, [new RecordingNetworkDiscovery()])
+      await controller.startReceiver(host.abilityContext())
+      transport.receiverCallbacks?.onLinkWatchPresence?.('mac-id', true)
+      transport.receiverCallbacks?.onLinkWatchPresence?.('mac-id', true)
+      expect(transport.candidates.join(',')).assertEqual('192.0.2.10:51888')
+      expect(host.watchReachableDeviceIds.join(',')).assertEqual('mac-id')
+      expect(host.watchConnectingDeviceIds.join(',')).assertEqual('mac-id')
+      expect(controller.isBidirectionallyAlive('mac-id')).assertFalse()
+      transport.watches[0].onConfirmed()
+      expect(host.watchConnectingDeviceIds.length).assertEqual(0)
+      expect(controller.isBidirectionallyAlive('mac-id')).assertTrue()
+      await controller.stopDiscovery()
+    })
+
+    it('checks acknowledged legacy discovery over TCP without trusting the UDP acknowledgement', 0, async () => {
+      const discovery = new RecordingNetworkDiscovery()
+      const host = createNetworkTestHost()
+      const transport = new RecordingAutoConnectTransfer()
+      host.transferService = transport
+      const controller = new NetworkTestController(host, [discovery])
+      await controller.startDiscovery()
+      const device = createDeviceInfo('Mac', 51888, 'mac-id', '192.0.2.10', 'macOS', '26', 'mac-fingerprint')
+      device.acknowledgedDeviceId = 'pad-id'
+      discovery.emit(device)
+      expect(transport.legacyCandidates.join(',')).assertEqual('192.0.2.10:51888')
+      expect(controller.isBidirectionallyAlive('mac-id')).assertFalse()
+      await controller.stopDiscovery()
     })
 
     it('ignores callbacks from a stopped discovery service', 0, async () => {

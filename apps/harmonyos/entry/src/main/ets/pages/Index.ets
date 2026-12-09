@@ -85,6 +85,7 @@ struct Index {
   @Local selectedDeviceIds: Array<string> = []
   @Local reconnectingDeviceIds: Array<string> = []
   @Local watchReachableDeviceIds: Array<string> = []
+  @Local watchConnectingDeviceIds: Array<string> = []
   @Local trustedDeviceIds: Array<string> = []
   @Local persistedDevices: Array<DeviceInfo> = []
   @Local currentTransfers: Array<TransferListItem> = []
@@ -438,6 +439,7 @@ struct Index {
       connectedDevices: this.connectedDevices,
       offlineDevices: this.offlineDevices,
       watchReachableDeviceIds: this.watchReachableDeviceIds,
+      watchConnectingDeviceIds: this.watchConnectingDeviceIds,
       onReconnectDevice: (device: DeviceInfo) => this.network().reconnectReachableDevice(device),
       unpairedDevices: this.unpairedDevices,
       selectedDeviceIds: this.selectedDeviceIds,

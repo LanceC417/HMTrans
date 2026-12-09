@@ -113,7 +113,14 @@ final class ScreenCastManager {
     private(set) var sessions: [ScreenCastSessionModel] = []
     private(set) var lastNetworkTestResult: ScreenCastNetworkTestResult?
 
-    private let receiver = ScreenCastReceiverService()
+    private let receiver: any ScreenCastReceiving
+    private let presentsWindows: Bool
+    private var receiverGeneration: UUID?
+
+    init(receiver: any ScreenCastReceiving = ScreenCastReceiverService(), presentsWindows: Bool = true) {
+        self.receiver = receiver
+        self.presentsWindows = presentsWindows
+    }
 
     var isCasting: Bool { !sessions.isEmpty }
     var canAcceptNewSession: Bool { sessions.count < Self.maximumConcurrentStreams }
@@ -129,17 +136,21 @@ final class ScreenCastManager {
 
     func start(port: UInt16) {
         listeningPort = port
+        let generation = UUID()
+        receiverGeneration = generation
         do {
-            try receiver.start(port: port, callbacks: makeCallbacks())
+            try receiver.start(port: port, callbacks: makeCallbacks(generation: generation))
             state = .listening
             detail = "等待已配对的 MatePad 发起投屏"
         } catch {
+            receiverGeneration = nil
             state = .failed
             detail = "投屏服务启动失败：\(error.localizedDescription)"
         }
     }
 
     func restart(port: UInt16) {
+        receiverGeneration = nil
         receiver.stop()
         clearAllSessions()
         state = .stopped
@@ -147,6 +158,7 @@ final class ScreenCastManager {
     }
 
     func stopService() {
+        receiverGeneration = nil
         receiver.stop()
         clearAllSessions()
         state = .stopped
@@ -154,26 +166,31 @@ final class ScreenCastManager {
     }
 
     func stopCasting(sessionID: String) {
-        receiver.stopStream(sessionID: sessionID)
+        requestStop(sessionID: sessionID, reason: "Mac 已停止投屏")
     }
 
     func stopAllCasting() {
-        receiver.stopAllStreams()
+        guard !sessions.isEmpty else { return }
+        let reason = "Mac 已停止全部投屏"
+        clearAllSessions()
+        state = .listening
+        detail = reason
+        receiver.stopAllStreams(reason: reason)
     }
 
     func showPlayer(sessionID: String) {
-        guard let session = session(for: sessionID) else { return }
+        guard presentsWindows, let session = session(for: sessionID) else { return }
         ScreenCastWindowRegistry.show(
             session: session,
             stop: { [weak self] in self?.stopCasting(sessionID: sessionID) }
         )
     }
 
-    private func makeCallbacks() -> ScreenCastReceiverService.Callbacks {
+    private func makeCallbacks(generation: UUID) -> ScreenCastReceiverService.Callbacks {
         ScreenCastReceiverService.Callbacks(
             onListening: { [weak self] port in
-                Task { @MainActor in
-                    guard let self else { return }
+                DispatchQueue.main.async {
+                    guard let self, self.receiverGeneration == generation else { return }
                     self.listeningPort = port
                     if self.sessions.isEmpty {
                         self.state = .listening
@@ -182,25 +199,19 @@ final class ScreenCastManager {
                 }
             },
             onConnected: { [weak self] sessionID, hello in
-                Task { @MainActor in
-                    guard let self, self.session(for: sessionID) == nil else { return }
+                DispatchQueue.main.async {
+                    guard let self, self.receiverGeneration == generation, self.session(for: sessionID) == nil else { return }
                     let session = ScreenCastSessionModel(id: sessionID, hello: hello)
                     self.sessions.append(session)
                     self.state = .connecting
                     self.updateOverallDetail()
-                    ScreenCastWindowRegistry.show(
-                        session: session,
-                        stop: { [weak self] in self?.stopCasting(sessionID: sessionID) }
-                    )
-                    ScreenCastWindowRegistry.updateAspectRatio(
-                        sessionID: sessionID,
-                        ratio: session.sourceAspectRatio
-                    )
+                    self.showPlayer(sessionID: sessionID)
                 }
             },
             onVideoConfig: { [weak self] sessionID, config in
-                Task { @MainActor in
-                    guard let session = self?.session(for: sessionID) else { return }
+                DispatchQueue.main.async {
+                    guard let self, self.receiverGeneration == generation,
+                          let session = self.session(for: sessionID) else { return }
                     session.apply(config)
                     ScreenCastWindowRegistry.updateAspectRatio(
                         sessionID: sessionID,
@@ -209,16 +220,18 @@ final class ScreenCastManager {
                 }
             },
             onVideoFrame: { [weak self] sessionID, data, ptsUs, keyFrame, codecConfig in
-                Task { @MainActor in
-                    guard let self, let session = self.session(for: sessionID) else { return }
+                DispatchQueue.main.async {
+                    guard let self, self.receiverGeneration == generation,
+                          let session = self.session(for: sessionID) else { return }
                     session.decode(
                         data: data,
                         ptsUs: ptsUs,
                         keyFrame: keyFrame,
                         codecConfig: codecConfig
                     ) { [weak self] result in
-                        Task { @MainActor in
-                            guard let self, let current = self.session(for: sessionID), current === session else {
+                        DispatchQueue.main.async {
+                            guard let self, self.receiverGeneration == generation,
+                                  let current = self.session(for: sessionID), current === session else {
                                 return
                             }
                             switch result {
@@ -239,33 +252,30 @@ final class ScreenCastManager {
                                     "解码投屏帧失败 session=\(sessionID, privacy: .public)：\(error.localizedDescription, privacy: .public)"
                                 )
                                 session.fail(error.localizedDescription)
-                                self.receiver.stopStream(sessionID: sessionID, reason: "Mac 解码失败")
+                                self.requestStop(sessionID: sessionID, reason: "Mac 解码失败")
                             }
                         }
                     }
                 }
             },
             onDisconnected: { [weak self] sessionID, reason in
-                Task { @MainActor in
-                    guard let self, let session = self.session(for: sessionID) else { return }
-                    session.reset()
-                    self.sessions.removeAll { $0.id == sessionID }
-                    ScreenCastWindowRegistry.close(sessionID: sessionID)
-                    self.state = self.sessions.isEmpty ? .listening :
-                        (self.sessions.contains { $0.state == .casting } ? .casting : .connecting)
-                    self.detail = self.sessions.isEmpty ? reason : "\(reason)；其余 \(self.sessions.count) 路继续投屏"
+                DispatchQueue.main.async {
+                    guard let self, self.receiverGeneration == generation else { return }
+                    self.finishSession(sessionID: sessionID, reason: reason)
                 }
             },
             onNetworkTestCompleted: { [weak self] result in
-                Task { @MainActor in
-                    self?.lastNetworkTestResult = result
-                    self?.detail = "网络测试完成：\(String(format: "%.1f", result.throughputMbps)) Mbps"
+                DispatchQueue.main.async {
+                    guard let self, self.receiverGeneration == generation else { return }
+                    self.lastNetworkTestResult = result
+                    self.detail = "网络测试完成：\(String(format: "%.1f", result.throughputMbps)) Mbps"
                 }
             },
             onFailure: { [weak self] reason in
-                Task { @MainActor in
-                    self?.state = .failed
-                    self?.detail = reason
+                DispatchQueue.main.async {
+                    guard let self, self.receiverGeneration == generation else { return }
+                    self.state = .failed
+                    self.detail = reason
                 }
             }
         )
@@ -282,9 +292,26 @@ final class ScreenCastManager {
             : "正在建立投屏（\(castingCount)/\(sessions.count) 路已显示）"
     }
 
+    private func requestStop(sessionID: String, reason: String) {
+        guard finishSession(sessionID: sessionID, reason: reason) else { return }
+        receiver.stopStream(sessionID: sessionID, reason: reason)
+    }
+
+    @discardableResult
+    private func finishSession(sessionID: String, reason: String) -> Bool {
+        guard let index = sessions.firstIndex(where: { $0.id == sessionID }) else { return false }
+        let finished = sessions.remove(at: index)
+        // Hide and close the native window before flushing its decoded image.
+        ScreenCastWindowRegistry.close(sessionID: sessionID)
+        finished.reset()
+        state = sessions.isEmpty ? .listening : (sessions.contains { $0.state == .casting } ? .casting : .connecting)
+        detail = sessions.isEmpty ? reason : "\(reason)；其余 \(sessions.count) 路继续投屏"
+        return true
+    }
+
     private func clearAllSessions() {
+        ScreenCastWindowRegistry.closeAll()
         sessions.forEach { $0.reset() }
         sessions.removeAll()
-        ScreenCastWindowRegistry.closeAll()
     }
 }

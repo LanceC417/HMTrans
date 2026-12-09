@@ -24,6 +24,8 @@ import {
 const MAX_QUEUED_FRAMES: number = 4
 const MAX_QUEUED_BYTES: number = 32 * 1024 * 1024
 const ACK_TIMEOUT_MS: number = 10000
+const STOP_SOCKET_TIMEOUT_MS: number = 500
+const AUTHENTICATED_STOP_REASON: string = 'Mac 已停止投屏'
 const RECONNECT_WINDOW_MS: number = 10000
 // 系统录屏被用户从状态栏／控制中心直接终止时，原生状态回调不一定能覆盖所有终止码；
 // 用编码帧是否持续到达兜底判断，避免手机侧卡在"投屏中"而 Mac 只是画面冻结变黑。
@@ -77,6 +79,11 @@ interface QueuedFrame {
   data: ArrayBuffer
   ptsUs: number
   flags: number
+}
+
+interface ReceivedCastAck {
+  ack: CastAck
+  authenticated: boolean
 }
 
 interface CastEndPayload {
@@ -144,6 +151,8 @@ export class ScreenCastSenderService {
    */
   private sendTail: Promise<void> = Promise.resolve()
   private stopped: boolean = true
+  private cleanup: Promise<void> = Promise.resolve()
+  private controlTail: Promise<void> = Promise.resolve()
   private heartbeatTimer?: number
   private lastMacActivityAt: number = 0
   private lastFrameAt: number = 0
@@ -168,32 +177,38 @@ export class ScreenCastSenderService {
     const module = await loadNativeScreenCaptureModule()
     module.onFrame((frame: NativeFrame) => this.enqueueFrame(frame))
     module.onState((state: number, message: string) => {
-      if (state < 0 && !this.stopped) {
-        const detail = message === 'screen_capture_ended_by_system' ? '系统已结束屏幕录制' :
+      if (this.stopped || message === 'screen_capture_stopped_by_app') return
+      if (message === 'screen_capture_stopped_by_user' || message === 'screen_capture_canceled') {
+        this.stop(message === 'screen_capture_canceled' ? '已取消屏幕录制' : '已停止屏幕录制').catch(() => {})
+      } else if (state < 0) {
+        const detail = message === 'screen_capture_interrupted' ? '系统中断了屏幕录制' :
           `系统投屏采集异常（${Math.abs(state)}）`
         this.fail(detail)
       }
-      if (message === 'screen_capture_stopped_by_app') return
     })
     this.nativeModule = module
     return module
   }
 
   async start(target: ScreenCastTarget, callbacks: ScreenCastSenderCallbacks): Promise<void> {
+    if (!this.stopped) await this.stop('重新开始投屏')
+    await this.cleanup
     this.target = target
     this.callbacks = callbacks
+    const sessionId = util.generateRandomUUID(false)
+    this.sessionId = sessionId
+    this.stopped = false
     try {
       const nativeModule = await this.ensureNativeModule()
-      if (!this.stopped) await this.stop('重新开始投屏')
-      this.stopped = false
+      if (this.stopped || this.sessionId !== sessionId) return
       this.captureOptions = captureOptions(target.resolution, target.frameRate)
-      this.sessionId = util.generateRandomUUID(false)
       this.connectionId = ''
       this.cipher = undefined
       this.sequence = 1
       this.queue = []
       this.queuedBytes = 0
       this.sendTail = Promise.resolve()
+      this.sending = false
       this.droppedFrames = 0
       this.sentFrames = 0
       this.sentBytes = 0
@@ -206,36 +221,50 @@ export class ScreenCastSenderService {
       this.lastMacActivityAt = Date.now()
       this.lastFrameAt = Date.now()
       await this.connectAndHandshake(false)
+      if (this.stopped || this.sessionId !== sessionId) return
       this.publishState('authorizing', '请在系统弹窗中允许屏幕录制')
       const captureResult = nativeModule.startCapture(this.captureOptions)
       if (!captureResult.started) throw new Error(captureStartError(captureResult))
       await this.sendVideoConfig()
+      if (this.stopped || this.sessionId !== sessionId) return
       this.mediaReady = true
       this.startHeartbeat()
       this.publishState('casting', `正在投屏到 ${target.deviceName}`)
       this.drainQueue().catch((err: Error) => this.reconnect().catch(() => this.fail(err.message)))
     } catch (err) {
       const error = err as Error
-      if (this.stopped) this.publishState('failed', error.message || '投屏启动失败')
-      else this.fail(error.message || '投屏启动失败')
+      if (this.stopped || this.sessionId !== sessionId) return
+      this.fail(error.message || '投屏启动失败')
       throw error
     }
   }
 
   async stop(reason: string = '用户停止投屏'): Promise<void> {
-    if (this.stopped) return
+    await this.finish('idle', reason, true)
+  }
+
+  private finish(state: CastSenderState, detail: string, sendEnd: boolean): Promise<void> {
+    if (this.stopped) return this.cleanup
     this.stopped = true
     this.clearHeartbeat()
     this.nativeModule?.stopCapture()
     this.queue = []
     this.queuedBytes = 0
     this.mediaReady = false
-    const endPayload: CastEndPayload = { reason }
-    try { await this.sendControl(CastMessageType.END, encodeCastJson(endPayload)) } catch (_) {}
+    this.latestCodecConfig = undefined
+    this.fps = 0
+    this.bitrate = 0
+    this.droppedFrames = 0
     const client = this.client
-    this.client = undefined
-    if (client) await client.close().catch(() => {})
-    this.publishState('idle', reason)
+    const endPayload: CastEndPayload = { reason: detail }
+    const end = sendEnd && client ? this.sendControl(CastMessageType.END, encodeCastJson(endPayload)) : Promise.resolve()
+    // A stalled write must never prevent normal local teardown or leave the receiver showing its last frame.
+    this.cleanup = withTimeout(end, STOP_SOCKET_TIMEOUT_MS, '投屏结束消息发送超时').catch(() => {}).then(async () => {
+      if (this.client === client) this.client = undefined
+      if (client) await withTimeout(client.close(), STOP_SOCKET_TIMEOUT_MS, '投屏连接关闭超时').catch(() => {})
+    })
+    this.publishState(state, detail)
+    return this.cleanup
   }
 
   isCasting(): boolean {
@@ -250,25 +279,30 @@ export class ScreenCastSenderService {
 
   private async connectAndHandshake(reconnecting: boolean): Promise<void> {
     const target = this.target
+    const sessionId = this.sessionId
     if (!target) throw new Error('缺少投屏目标')
     this.publishState(reconnecting ? 'reconnecting' : 'connecting', reconnecting ? '投屏连接中断，正在恢复' : '正在连接 Mac')
     this.mediaReady = false
     this.lastMacSequence = -1
     this.lastMacActivityAt = Date.now()
     const client = socket.constructTCPSocketInstance()
+    this.controlTail = Promise.resolve()
     const ackPromise = this.waitForAck(client)
-    client.on('error', () => {
-      if (!this.stopped && (this.nativeModule?.isCapturing() ?? false) && this.client === client) {
-        this.reconnect().catch((err: Error) => this.fail(err.message))
-      }
-    })
-    client.on('close', () => {
-      if (!this.stopped && (this.nativeModule?.isCapturing() ?? false) && this.client === client) {
-        this.reconnect().catch((err: Error) => this.fail(err.message))
-      }
-    })
+    ackPromise.catch(() => {})
+    const onSocketLoss = () => {
+      // END can be still authenticating when TCP delivers a close/error event.
+      if (this.client !== client) return
+      this.controlTail.then(() => {
+        if (!this.stopped && (this.nativeModule?.isCapturing() ?? false) && this.client === client) {
+          this.reconnect().catch((err: Error) => this.fail(err.message))
+        }
+      })
+    }
+    client.on('error', onSocketLoss)
+    client.on('close', onSocketLoss)
     try {
       await client.connect({ address: { address: target.host, port: target.port }, timeout: 10000 })
+      if (this.stopped || this.sessionId !== sessionId) throw new Error('投屏已停止')
       this.client = client
       // 每次 TCP 建连（包括自动重连）都使用新的上下文密钥，旧连接密文不能在新连接重放。
       this.connectionId = util.generateRandomUUID(false)
@@ -281,7 +315,15 @@ export class ScreenCastSenderService {
         height: this.captureOptions.height, frameRate: this.captureOptions.frameRate,
       }
       await client.send({ data: castPacket(CastMessageType.HELLO, CastPacketFlags.NONE, encodeCastJson(hello), 0, 0) })
-      const ack = await withTimeout(ackPromise, ACK_TIMEOUT_MS, 'Mac 未响应投屏请求')
+      const response = await withTimeout(ackPromise, ACK_TIMEOUT_MS, 'Mac 未响应投屏请求')
+      if (this.stopped || this.sessionId !== sessionId || this.client !== client) return
+      const ack = response.ack
+      if (reconnecting && response.authenticated && ack.accepted === false && ack.sessionId === sessionId &&
+        ack.reason === AUTHENTICATED_STOP_REASON) {
+        // Mac retained a terminal stop for this session; its fresh per-connection cipher verified the response.
+        await this.finish('idle', AUTHENTICATED_STOP_REASON, false)
+        return
+      }
       if (!ack.accepted || ack.sessionId !== this.sessionId) throw new Error(ack.reason ?? 'Mac 拒绝了投屏请求')
       // 新连接不等待旧连接遗留的写任务；旧任务持有旧 socket，会自行失败且不会污染本连接。
       this.sendTail = Promise.resolve()
@@ -293,8 +335,8 @@ export class ScreenCastSenderService {
     }
   }
 
-  private waitForAck(client: socket.TCPSocket): Promise<CastAck> {
-    return new Promise<CastAck>((resolve, reject) => {
+  private waitForAck(client: socket.TCPSocket): Promise<ReceivedCastAck> {
+    return new Promise<ReceivedCastAck>((resolve, reject) => {
       let buffer = new ArrayBuffer(0)
       let acknowledged = false
       client.on('error', (err) => {
@@ -304,6 +346,7 @@ export class ScreenCastSenderService {
         if (!acknowledged) reject(new Error('Mac 已关闭投屏连接'))
       })
       client.on('message', (info: socket.SocketMessageInfo) => {
+        if (this.stopped || this.client !== client) return
         buffer = concatBuffers([buffer, info.message])
         try {
           while (buffer.byteLength >= CAST_HEADER_LENGTH) {
@@ -325,8 +368,10 @@ export class ScreenCastSenderService {
               acknowledged = true
               this.decodeAck(header.flags, headerData, payload).then(resolve).catch(reject)
             } else {
-              this.handleMacPacket(header.type, header.flags, headerData, payload)
-                .catch((err: Error) => this.fail(err.message))
+              this.controlTail = this.controlTail.then(() =>
+                this.handleMacPacket(client, header.type, header.flags, headerData, payload)).catch((err: Error) => {
+                if (this.client === client) this.fail(err.message)
+              })
             }
           }
         } catch (err) {
@@ -337,31 +382,35 @@ export class ScreenCastSenderService {
   }
 
   /** 接受响应必须由已配对密钥认证；明文只允许携带拒绝原因。 */
-  private async decodeAck(flags: number, header: ArrayBuffer, payload: ArrayBuffer): Promise<CastAck> {
+  private async decodeAck(flags: number, header: ArrayBuffer, payload: ArrayBuffer): Promise<ReceivedCastAck> {
     const encrypted = (flags & CastPacketFlags.ENCRYPTED) !== 0
     if (encrypted) {
       if (!this.cipher) throw new Error('投屏配对密钥不可用')
-      return decodeCastJson<CastAck>(await this.cipher.decrypt(payload, header))
+      return { ack: decodeCastJson<CastAck>(await this.cipher.decrypt(payload, header)), authenticated: true }
     }
     const ack = decodeCastJson<CastAck>(payload)
     if (ack.accepted) throw new Error('Mac 返回了未认证的投屏响应')
-    return ack
+    return { ack, authenticated: false }
   }
 
   /** ACK 之后保持读取控制帧，使 Mac 的停止操作可以立即终止系统录屏。 */
-  private async handleMacPacket(type: CastMessageType, flags: number, header: ArrayBuffer,
-    payload: ArrayBuffer): Promise<void> {
+  private async handleMacPacket(client: socket.TCPSocket, type: CastMessageType, flags: number,
+    header: ArrayBuffer, payload: ArrayBuffer): Promise<void> {
+    if (this.stopped || this.client !== client) return
     if ((flags & CastPacketFlags.ENCRYPTED) === 0 || !this.cipher) {
       throw new Error('Mac 返回了未加密的投屏控制消息')
     }
     const plain = await this.cipher.decrypt(payload, header)
+    if (this.stopped || this.client !== client) return
     if (type === CastMessageType.STREAM_CONTROL) {
       const control = decodeCastJson<CastStreamControlPayload>(plain)
-      if (control.command === 'stop') await this.stop('Mac 已停止投屏')
+      if (control.command === 'stop') await this.finish('idle', AUTHENTICATED_STOP_REASON, false)
       return
     }
-    if (type === CastMessageType.ERROR || type === CastMessageType.END) {
-      await this.stop('Mac 已结束投屏')
+    if (type === CastMessageType.END) {
+      await this.finish('idle', 'Mac 已结束投屏', false)
+    } else if (type === CastMessageType.ERROR) {
+      await this.finish('failed', 'Mac 投屏接收异常', false)
     }
   }
 
@@ -404,8 +453,9 @@ export class ScreenCastSenderService {
   private async drainQueue(): Promise<void> {
     if (this.sending || this.stopped || !this.mediaReady) return
     this.sending = true
+    const sessionId = this.sessionId
     try {
-      while (!this.stopped && this.queue.length > 0) {
+      while (this.sessionId === sessionId && !this.stopped && this.queue.length > 0) {
         const frame = this.queue.shift()
         if (!frame) break
         this.queuedBytes -= frame.data.byteLength
@@ -413,12 +463,13 @@ export class ScreenCastSenderService {
         if ((frame.flags & NATIVE_SYNC_FRAME_FLAG) !== 0) flags |= CastPacketFlags.KEY_FRAME
         if ((frame.flags & NATIVE_CODEC_DATA_FLAG) !== 0) flags |= CastPacketFlags.CODEC_CONFIG
         await this.sendEncrypted(CastMessageType.VIDEO_FRAME, flags, frame.data, frame.ptsUs)
+        if (this.stopped || this.sessionId !== sessionId) return
         this.sentFrames += 1
         this.sentBytes += frame.data.byteLength
         this.publishStatistics()
       }
     } finally {
-      this.sending = false
+      if (this.sessionId === sessionId) this.sending = false
     }
   }
 
@@ -463,6 +514,10 @@ export class ScreenCastSenderService {
     this.heartbeatTimer = setInterval(() => {
       const heartbeat: CastHeartbeatPayload = { at: Date.now() }
       if (this.stopped) return
+      if (!(this.nativeModule?.isCapturing() ?? false)) {
+        this.stop('已停止屏幕录制').catch(() => {})
+        return
+      }
       if (this.mediaReady && !this.waitingForKeyFrame &&
         Date.now() - this.lastFrameAt > FRAME_STALL_TIMEOUT_MS) {
         this.fail('系统录屏已停止，投屏已结束')
@@ -485,6 +540,7 @@ export class ScreenCastSenderService {
   private async reconnect(): Promise<void> {
     if (this.stopped || this.reconnecting) return
     this.reconnecting = true
+    const sessionId = this.sessionId
     this.mediaReady = false
     this.waitingForKeyFrame = true
     this.queue = []
@@ -493,11 +549,14 @@ export class ScreenCastSenderService {
     const old = this.client
     this.client = undefined
     if (old) await old.close().catch(() => {})
-    while (!this.stopped && Date.now() < deadline) {
+    while (!this.stopped && this.sessionId === sessionId && Date.now() < deadline) {
       try {
         await new Promise<void>((resolve) => setTimeout(resolve, 800))
+        if (this.stopped || this.sessionId !== sessionId) return
         await this.connectAndHandshake(true)
+        if (this.stopped || this.sessionId !== sessionId) return
         await this.sendVideoConfig()
+        if (this.stopped || this.sessionId !== sessionId) return
         this.mediaReady = true
         this.publishState('casting', `已恢复投屏到 ${this.target?.deviceName ?? 'Mac'}`)
         this.reconnecting = false
@@ -505,27 +564,13 @@ export class ScreenCastSenderService {
         return
       } catch (_) {}
     }
+    if (this.stopped || this.sessionId !== sessionId) return
     this.reconnecting = false
     throw new Error('投屏连接恢复超时')
   }
 
   private fail(detail: string): void {
-    if (this.stopped) return
-    this.publishState('failed', detail)
-    this.clearHeartbeat()
-    this.nativeModule?.stopCapture()
-    this.queue = []
-    this.queuedBytes = 0
-    this.mediaReady = false
-    this.stopped = true
-    // 和 stop() 一样先把结束原因告知 Mac，再断开连接；否则 Mac 只会看到连接静默中断，
-    // 画面停在最后一帧（往往是系统结束录屏前推送的黑屏帧）却不会退出全屏播放。
-    const endPayload: CastEndPayload = { reason: detail }
-    this.sendControl(CastMessageType.END, encodeCastJson(endPayload)).catch(() => {}).finally(() => {
-      const client = this.client
-      this.client = undefined
-      if (client) client.close().catch(() => {})
-    })
+    this.finish('failed', detail, true).catch(() => {})
   }
 
   private publishStatistics(): void {

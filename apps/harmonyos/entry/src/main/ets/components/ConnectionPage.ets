@@ -20,6 +20,7 @@ export struct PadConnectionPage {
   @Param connectedDevices: Array<DeviceInfo> = []
   @Param offlineDevices: Array<DeviceInfo> = []
   @Param watchReachableDeviceIds: Array<string> = []
+  @Param watchConnectingDeviceIds: Array<string> = []
   @Param onReconnectDevice: (device: DeviceInfo) => void = (_device: DeviceInfo) => {}
   @Param unpairedDevices: Array<DeviceInfo> = []
   @Param selectedDeviceIds: Array<string> = []
@@ -209,6 +210,9 @@ export struct PadConnectionPage {
           Repeat<DeviceInfo>(this.connectedDevices)
             .each((item) => { this.DeviceCard(item.item, 'alive') })
             .key((device: DeviceInfo) => `alive-${device.deviceId}`)
+          Repeat<DeviceInfo>(this.connectingPairedDevices)
+            .each((item) => { this.DeviceCard(item.item, 'connecting') })
+            .key((device: DeviceInfo) => `connecting-${device.deviceId}`)
           Repeat<DeviceInfo>(this.reachablePairedDevices)
             .each((item) => { this.DeviceCard(item.item, 'reachable') })
             .key((device: DeviceInfo) => `reachable-${device.deviceId}`)
@@ -237,6 +241,9 @@ export struct PadConnectionPage {
       Repeat<DeviceInfo>(this.connectedDevices)
         .each((item) => { this.DeviceIcon(item.item, 'alive') })
         .key((device: DeviceInfo) => `alive-${device.deviceId}`)
+      Repeat<DeviceInfo>(this.connectingPairedDevices)
+        .each((item) => { this.DeviceIcon(item.item, 'connecting') })
+        .key((device: DeviceInfo) => `connecting-${device.deviceId}`)
       Repeat<DeviceInfo>(this.reachablePairedDevices)
         .each((item) => { this.DeviceIcon(item.item, 'reachable') })
         .key((device: DeviceInfo) => `reachable-${device.deviceId}`)
@@ -291,7 +298,12 @@ export struct PadConnectionPage {
 
   @Computed
   get reachablePairedDevices(): Array<DeviceInfo> {
-    return this.offlineDevices.filter((device: DeviceInfo) => this.watchReachableDeviceIds.indexOf(device.deviceId) >= 0)
+    return this.offlineDevices.filter((device: DeviceInfo) => this.pairedVisualState(device) === 'reachable')
+  }
+
+  @Computed
+  get connectingPairedDevices(): Array<DeviceInfo> {
+    return this.offlineDevices.filter((device: DeviceInfo) => this.pairedVisualState(device) === 'connecting')
   }
 
   @Computed
@@ -301,12 +313,14 @@ export struct PadConnectionPage {
 
   // 四种视觉状态独立于配对记录：绿色已连接、琥珀色在线待连接、灰色离线、蓝色未配对。
   private pairedVisualState(device: DeviceInfo): string {
-    return this.watchReachableDeviceIds.indexOf(device.deviceId) >= 0 ? 'reachable' : 'offline'
+    if (this.watchReachableDeviceIds.indexOf(device.deviceId) < 0) return 'offline'
+    return this.watchConnectingDeviceIds.indexOf(device.deviceId) >= 0 ? 'connecting' : 'reachable'
   }
 
   private deviceStatus(device: DeviceInfo, state: string): string {
     if (state === 'alive') return `已连接 · ${device.ip}`
     if (state === 'reachable') return '对方已在线 · 待连接'
+    if (state === 'connecting') return '对方已在线 · 正在自动连接'
     if (state === 'offline') return '已离线 · 已配对'
     if (state === 'unavailable') return '暂未发现该设备'
     return '新设备 · 未配对'
@@ -314,21 +328,21 @@ export struct PadConnectionPage {
 
   private statusColor(state: string): ResourceColor {
     if (state === 'alive') return $r('app.color.success')
-    if (state === 'reachable') return $r('app.color.device_reachable_text')
+    if (state === 'reachable' || state === 'connecting') return $r('app.color.device_reachable_text')
     if (state === 'offline' || state === 'unavailable') return $r('app.color.device_offline_text')
     return $r('app.color.accent')
   }
 
   private statusSurface(state: string): ResourceColor {
     if (state === 'alive') return $r('app.color.state_connected_surface')
-    if (state === 'reachable') return $r('app.color.device_reachable_surface')
+    if (state === 'reachable' || state === 'connecting') return $r('app.color.device_reachable_surface')
     if (state === 'offline' || state === 'unavailable') return $r('app.color.device_offline_surface')
     return $r('app.color.accent_surface')
   }
 
   private statusBorder(state: string, selected: boolean): ResourceColor {
     if (state === 'alive') return selected ? $r('app.color.success') : $r('app.color.state_connected_border')
-    if (state === 'reachable') return $r('app.color.device_reachable_border')
+    if (state === 'reachable' || state === 'connecting') return $r('app.color.device_reachable_border')
     if (state === 'offline' || state === 'unavailable') return $r('app.color.device_offline_border')
     return $r('app.color.accent')
   }
@@ -492,7 +506,7 @@ export struct PadConnectionPage {
       color: this.statusBorder(state, this.selectedDeviceIds.indexOf(device.deviceId) >= 0) })
     .onClick(() => {
       if (state === 'new') this.onPairDevice(device)
-      else if (state === 'offline' || state === 'reachable') {
+      else if (state === 'offline' || state === 'reachable' || state === 'connecting') {
         this.detailDevice = device
         this.showDeviceDetail = true
       } else this.onToggleTarget(device)

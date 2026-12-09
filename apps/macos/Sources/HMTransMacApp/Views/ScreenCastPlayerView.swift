@@ -290,10 +290,14 @@ private final class ScreenCastWindowController: NSObject, NSWindowDelegate {
 
     func closeWithoutStopping() {
         window.orderOut(nil)
+        window.delegate = nil
+        window.close()
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        stop()
+        // Let AppKit finish processing the close-button event before closing the
+        // window ourselves; closing inside this delegate would re-enter AppKit.
+        DispatchQueue.main.async { [weak self] in self?.stop() }
         return false
     }
 

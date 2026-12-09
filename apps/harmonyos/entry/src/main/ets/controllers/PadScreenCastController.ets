@@ -143,7 +143,11 @@ export class PadScreenCastController {
       }, {
         onState: (state: CastSenderState, detail: string) => {
           if (state === 'idle' || state === 'failed') this.setBackgroundActive(false)
-          this.host.runOnUi(() => { this.host.castState = state; this.host.castDetail = detail })
+          this.host.runOnUi(() => {
+            this.host.castState = state
+            this.host.castDetail = detail
+            if (state === 'idle') this.clearCastSnapshot()
+          })
         },
         onStatistics: (fps: number, bitrate: number, droppedFrames: number) => {
           this.host.runOnUi(() => {
@@ -166,6 +170,10 @@ export class PadScreenCastController {
     this.setBackgroundActive(false)
     this.host.castState = 'idle'
     this.host.castDetail = reason
+    this.clearCastSnapshot()
+  }
+
+  private clearCastSnapshot(): void {
     this.host.castDeviceId = ''
     this.host.castDeviceName = ''
     this.host.castFps = 0

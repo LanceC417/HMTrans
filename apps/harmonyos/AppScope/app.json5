@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "com.HMTrans.app",
     "vendor": "linksc",
-    "versionCode": 18,
-    "versionName": "0.3.5",
+    "versionCode": 20,
+    "versionName": "0.3.6",
     "icon": "$media:app_icon",
     "label": "$string:app_name"
   }

@@ -5,14 +5,22 @@ import OSLog
 
 private let screenCastLogger = Logger(subsystem: "com.linksc.hmtrans.mac", category: "ScreenCast")
 
+protocol ScreenCastReceiving: AnyObject {
+    func start(port: UInt16, callbacks: ScreenCastReceiverService.Callbacks) throws
+    func stop()
+    func stopStream(sessionID: String, reason: String)
+    func stopAllStreams(reason: String)
+}
+
 /// 独立于文件传输端口的投屏接收器。监听器只管理会话注册；每条已接收连接
 /// 使用自己的串行队列解析、验序和解密，避免一台 Pad 的高码率流阻塞另一台。
-final class ScreenCastReceiverService: @unchecked Sendable {
+final class ScreenCastReceiverService: ScreenCastReceiving, @unchecked Sendable {
     static let maximumConcurrentStreams = ScreenCastAdmissionPolicy.maximumConcurrentStreams
     private static let maximumPendingHandshakes = 8
 
     fileprivate enum AuthorizationResult {
         case accepted(String)
+        case stopped(String)
         case rejected(String)
     }
 
@@ -33,6 +41,8 @@ final class ScreenCastReceiverService: @unchecked Sendable {
     private var sessions: [ObjectIdentifier: ScreenCastReceiverSession] = [:]
     private var activeSessions: [String: (session: ScreenCastReceiverSession, hello: ScreenCastHello)] = [:]
     private var activeNetworkTest: ScreenCastReceiverSession?
+    /// Briefly suppress sender auto-reconnect for sessions explicitly stopped by Mac.
+    private var localStops: [String: Date] = [:]
     private var callbacks: Callbacks?
 
     func start(port: UInt16, callbacks: Callbacks) throws {
@@ -46,6 +56,7 @@ final class ScreenCastReceiverService: @unchecked Sendable {
             self.sessions.removeAll()
             self.activeSessions.removeAll()
             self.activeNetworkTest = nil
+            self.localStops.removeAll()
             existingSessions.forEach { $0.requestClose(reason: "投屏服务正在重启", notifyPeer: true) }
             self.listener = listener
             self.callbacks = callbacks
@@ -90,20 +101,36 @@ final class ScreenCastReceiverService: @unchecked Sendable {
             sessions.removeAll()
             activeSessions.removeAll()
             activeNetworkTest = nil
+            callbacks = nil
             existingSessions.forEach { $0.requestClose(reason: "Mac 已停止投屏服务", notifyPeer: true) }
         }
     }
 
-    func stopStream(sessionID: String, reason: String = "Mac 已停止投屏") {
+    func stopStream(sessionID: String, reason: String) {
         queue.async { [weak self] in
-            self?.activeSessions[sessionID]?.session.requestClose(reason: reason, notifyPeer: true)
+            guard let self else { return }
+            rememberLocalStop(sessionID)
+            activeSessions[sessionID]?.session.requestClose(reason: reason, notifyPeer: true)
         }
     }
 
-    func stopAllStreams(reason: String = "Mac 已停止全部投屏") {
+    func stopAllStreams(reason: String) {
         queue.async { [weak self] in
-            self?.activeSessions.values.forEach { $0.session.requestClose(reason: reason, notifyPeer: true) }
+            guard let self else { return }
+            for (id, entry) in activeSessions {
+                rememberLocalStop(id)
+                entry.session.requestClose(reason: reason, notifyPeer: true)
+            }
         }
+    }
+
+    private func rememberLocalStop(_ id: String) {
+        let now = Date()
+        localStops = localStops.filter { $0.value > now }
+        if localStops.count >= 64, let oldest = localStops.min(by: { $0.value < $1.value }) {
+            localStops.removeValue(forKey: oldest.key)
+        }
+        localStops[id] = now.addingTimeInterval(20)
     }
 
     private func authorize(_ hello: ScreenCastHello) -> AuthorizationResult {
@@ -131,6 +158,9 @@ final class ScreenCastReceiverService: @unchecked Sendable {
         guard let secret = TrustedDevicesStore.sharedSecret(for: hello.deviceId), secret.count == 64 else {
             return .rejected("该配对来自旧版本，请删除设备后重新配对以启用投屏")
         }
+        if let stopUntil = localStops[hello.sessionId], stopUntil > Date() {
+            return .stopped(secret)
+        }
         if let reason = ScreenCastAdmissionPolicy.rejectionReason(
             existing: activeSessions.values.map { $0.hello },
             candidate: hello
@@ -145,6 +175,8 @@ final class ScreenCastReceiverService: @unchecked Sendable {
         case let .accepted(secret):
             activeSessions[hello.sessionId] = (session, hello)
             return .accepted(secret)
+        case let .stopped(secret):
+            return .stopped(secret)
         case let .rejected(reason):
             return .rejected(reason)
         }
@@ -198,11 +230,17 @@ final class ScreenCastReceiverService: @unchecked Sendable {
         sessionID: String,
         from session: ScreenCastReceiverSession
     ) {
-        callbacks?.onVideoConfig(sessionID, config)
+        queue.async { [weak self, weak session] in
+            guard let self, let session, activeSessions[sessionID]?.session === session else { return }
+            callbacks?.onVideoConfig(sessionID, config)
+        }
     }
 
     fileprivate func authenticated(_ hello: ScreenCastHello, from session: ScreenCastReceiverSession) {
-        callbacks?.onConnected(hello.sessionId, hello)
+        queue.async { [weak self, weak session] in
+            guard let self, let session, activeSessions[hello.sessionId]?.session === session else { return }
+            callbacks?.onConnected(hello.sessionId, hello)
+        }
     }
 
     fileprivate func publishFrame(
@@ -213,11 +251,17 @@ final class ScreenCastReceiverService: @unchecked Sendable {
         sessionID: String,
         from session: ScreenCastReceiverSession
     ) {
-        callbacks?.onVideoFrame(sessionID, data, ptsUs, keyFrame, codecConfig)
+        queue.async { [weak self, weak session] in
+            guard let self, let session, activeSessions[sessionID]?.session === session else { return }
+            callbacks?.onVideoFrame(sessionID, data, ptsUs, keyFrame, codecConfig)
+        }
     }
 
-    fileprivate func networkTestCompleted(_ result: ScreenCastNetworkTestResult) {
-        callbacks?.onNetworkTestCompleted(result)
+    fileprivate func networkTestCompleted(_ result: ScreenCastNetworkTestResult, from session: ScreenCastReceiverSession) {
+        queue.async { [weak self, weak session] in
+            guard let self, let session, activeNetworkTest === session else { return }
+            callbacks?.onNetworkTestCompleted(result)
+        }
     }
 
     fileprivate func sessionClosed(_ session: ScreenCastReceiverSession, reason: String) {
@@ -276,10 +320,12 @@ private final class ScreenCastReceiverSession: @unchecked Sendable {
     }
 
     func requestClose(reason: String, notifyPeer: Bool) {
-        queue.async { [weak self] in self?.close(reason: reason, notifyPeer: notifyPeer) }
+        // stop()/restart may release the registry immediately. Retain the session
+        // until the queued stop command and socket shutdown have been scheduled.
+        queue.async { [self] in close(reason: reason, notifyPeer: notifyPeer) }
     }
 
-    func close(reason: String, notifyPeer: Bool) {
+    func close(reason: String, notifyPeer: Bool, finalPacket: Data? = nil) {
         guard !closed else { return }
         closed = true
         screenCastLogger.info("关闭投屏连接：\(reason, privacy: .public)")
@@ -288,15 +334,20 @@ private final class ScreenCastReceiverSession: @unchecked Sendable {
         heartbeatTimer?.cancel()
         heartbeatTimer = nil
         owner?.sessionClosed(self, reason: reason)
-        if notifyPeer, hello != nil,
-           let packet = try? encryptedPacket(
-               type: .streamControl,
-               payload: encodeScreenCastJSON(ScreenCastStreamControl(command: "stop"))
-           ) {
-            // 先把停止命令交给内核发送，再取消连接，Pad 才能立即关闭系统录屏。
-            connection.send(content: packet, completion: .contentProcessed { [self] _ in
+        let packet = finalPacket ?? (notifyPeer && hello != nil ? try? encryptedPacket(
+            type: .streamControl, payload: encodeScreenCastJSON(ScreenCastStreamControl(command: "stop"))
+        ) : nil)
+        if let packet {
+            // Send the encrypted stop followed by TCP EOF. Do not immediately
+            // cancel a processed write: it only means the stack has accepted it.
+            let connection = connection
+            connection.send(content: packet, contentContext: .finalMessage, isComplete: true,
+                            completion: .contentProcessed { error in
+                                if error != nil { connection.cancel() }
+                            })
+            queue.asyncAfter(deadline: .now() + .milliseconds(750)) {
                 connection.cancel()
-            })
+            }
             return
         }
         connection.cancel()
@@ -305,7 +356,7 @@ private final class ScreenCastReceiverSession: @unchecked Sendable {
     private func receiveNext() {
         guard !closed else { return }
         connection.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self] data, _, complete, error in
-            guard let self else { return }
+            guard let self, !closed else { return }
             if let data, !data.isEmpty {
                 do {
                     for packet in try parser.append(data) {
@@ -374,7 +425,7 @@ private final class ScreenCastReceiverSession: @unchecked Sendable {
                         ),
                         reason: reason
                     )
-                case .none:
+                case .stopped, .none:
                     close(reason: "投屏网络测试服务不可用", notifyPeer: false)
                 }
                 return
@@ -399,6 +450,20 @@ private final class ScreenCastReceiverSession: @unchecked Sendable {
                     owner?.sessionClosed(self, reason: error.localizedDescription)
                     throw error
                 }
+            case let .stopped(secret):
+                // Only a previously paired phone receives this disposition.
+                // Authenticate the rejection with this reconnect's fresh cipher
+                // context so it cannot be forged or replayed to stop a sender.
+                cipher = try ScreenCastCipher(
+                    sharedSecret: secret,
+                    sessionID: "\(castHello.sessionId)|\(castHello.connectionId)"
+                )
+                let reason = "Mac 已停止投屏"
+                let finalAck = try encryptedPacket(
+                    type: .ack,
+                    payload: encodeScreenCastJSON(ScreenCastAck(accepted: false, sessionId: castHello.sessionId, reason: reason))
+                )
+                close(reason: reason, notifyPeer: false, finalPacket: finalAck)
             case let .rejected(reason):
                 try sendPlainAndClose(
                         type: .ack,
@@ -491,7 +556,7 @@ private final class ScreenCastReceiverSession: @unchecked Sendable {
                   result.receivedBytes == testHello.payloadBytes else {
                 throw ScreenCastProtocolError.invalidHeader
             }
-            owner?.networkTestCompleted(result)
+            owner?.networkTestCompleted(result, from: self)
             close(reason: "投屏网络测试完成", notifyPeer: false)
         case .networkTestPong:
             throw ScreenCastProtocolError.invalidHeader

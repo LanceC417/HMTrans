@@ -269,9 +269,11 @@ export struct CastSettingsOverlay {
   @Builder
   private ResolutionButton(title: string, value: string) {
     Button(title).layoutWeight(1).height(38).fontSize(13)
-      .fontColor(this.resolution === value ? '#FFFFFF' : $r('app.color.text_primary'))
-      .backgroundColor(this.resolution === value ? $r('app.color.accent') : $r('app.color.control_track'))
-      .borderRadius(10).enabled(this.resolutionAvailable(value)).opacity(this.resolutionAvailable(value) ? 1 : 0.45)
+      .fontColor(this.resolution === value ? $r('app.color.popup_selected_text') : $r('app.color.text_primary'))
+      .backgroundColor(this.resolution === value ? $r('app.color.accent') : $r('app.color.popup_content_surface'))
+      .borderRadius(10)
+      .border({ width: 1, color: this.resolution === value ? Color.Transparent : $r('app.color.popup_content_border') })
+      .enabled(this.resolutionAvailable(value)).opacity(this.resolutionAvailable(value) ? 1 : 0.45)
       .onClick(() => this.onResolutionChanged(value))
       .accessibilityDescription(this.resolution === value ? '当前已选择' :
         this.resolutionAvailable(value) ? '点按选择' : '当前设备不支持')
@@ -280,9 +282,11 @@ export struct CastSettingsOverlay {
   @Builder
   private FrameRateButton(title: string, value: number) {
     Button(title).layoutWeight(1).height(38).fontSize(13)
-      .fontColor(this.frameRate === value ? '#FFFFFF' : $r('app.color.text_primary'))
-      .backgroundColor(this.frameRate === value ? $r('app.color.accent') : $r('app.color.control_track'))
-      .borderRadius(10).enabled(this.modeSupported(this.resolution, value))
+      .fontColor(this.frameRate === value ? $r('app.color.popup_selected_text') : $r('app.color.text_primary'))
+      .backgroundColor(this.frameRate === value ? $r('app.color.accent') : $r('app.color.popup_content_surface'))
+      .borderRadius(10)
+      .border({ width: 1, color: this.frameRate === value ? Color.Transparent : $r('app.color.popup_content_border') })
+      .enabled(this.modeSupported(this.resolution, value))
       .opacity(this.modeSupported(this.resolution, value) ? 1 : 0.45)
       .onClick(() => this.onFrameRateChanged(value))
       .accessibilityDescription(this.frameRate === value ? '当前已选择' :
@@ -331,11 +335,12 @@ export struct NetworkTestResultOverlay {
               Column({ space: 7 }) {
                 Text('测试内容').fontSize(12).fontWeight(FontWeight.Bold).fontColor($r('app.color.text_primary'))
                 Text('• 平均延迟与网络抖动\n• 本机到 Mac 的实际上行吞吐\n• 可用性结论和推荐投屏参数')
-                  .fontSize(12).lineHeight(19).fontColor($r('app.color.text_secondary'))
+                  .fontSize(12).lineHeight(19).fontColor($r('app.color.popup_content_secondary_text'))
                 Text('测试只发送约 32 MB 内存数据，不访问公网，也不会保存文件。')
-                  .fontSize(11).lineHeight(17).fontColor($r('app.color.text_secondary'))
+                  .fontSize(11).lineHeight(17).fontColor($r('app.color.popup_content_secondary_text'))
               }.alignItems(HorizontalAlign.Start).width('100%').padding(14)
-                .backgroundColor($r('app.color.control_track')).borderRadius(12)
+                .backgroundColor($r('app.color.popup_content_surface')).borderRadius(12)
+                .border({ width: 1, color: $r('app.color.popup_content_border') })
             } else if (this.state === 'running') {
               Column({ space: 10 }) {
                 LoadingProgress().width(36).height(36).color($r('app.color.accent_strong'))
@@ -352,7 +357,8 @@ export struct NetworkTestResultOverlay {
                 Text('建议投屏参数').fontSize(12).fontWeight(FontWeight.Bold).fontColor($r('app.color.text_primary'))
                 Text(this.recommendation).fontSize(13).lineHeight(19).fontColor($r('app.color.text_primary'))
               }.alignItems(HorizontalAlign.Start).width('100%').padding(14)
-                .backgroundColor($r('app.color.accent_surface')).borderRadius(12)
+                .backgroundColor($r('app.color.popup_accent_content_surface')).borderRadius(12)
+                .border({ width: 1, color: $r('app.color.popup_accent_content_border') })
             }
             if (this.state === 'completed' || this.state === 'failed') {
               Column({ space: 6 }) {
@@ -383,9 +389,10 @@ export struct NetworkTestResultOverlay {
   private MetricCard(label: string, value: string) {
     Column({ space: 5 }) {
       Text(value).fontSize(14).fontWeight(FontWeight.Bold).fontColor($r('app.color.text_primary'))
-      Text(label).fontSize(10).fontColor($r('app.color.text_secondary'))
+      Text(label).fontSize(10).fontColor($r('app.color.popup_content_secondary_text'))
     }.layoutWeight(1).height(66).justifyContent(FlexAlign.Center)
-      .backgroundColor($r('app.color.control_track')).borderRadius(11)
+      .backgroundColor($r('app.color.popup_content_surface')).borderRadius(11)
+      .border({ width: 1, color: $r('app.color.popup_content_border') })
   }
 
   private resultTitle(): string {
@@ -455,13 +462,15 @@ export struct NetworkDiagnosisOverlay {
                     .fontColor($r('app.color.text_primary')).textAlign(TextAlign.Start)
                 }, (line: string) => line)
               }.alignItems(HorizontalAlign.Start).width('100%').padding(14)
-                .backgroundColor($r('app.color.control_track')).borderRadius(12)
+                .backgroundColor($r('app.color.popup_content_surface')).borderRadius(12)
+                .border({ width: 1, color: $r('app.color.popup_content_border') })
               Column({ space: 6 }) {
                 Text('结论与处理建议').fontSize(12).fontWeight(FontWeight.Bold)
                   .fontColor($r('app.color.text_primary'))
-                Text(this.advice).fontSize(12).lineHeight(19).fontColor($r('app.color.text_secondary'))
+                Text(this.advice).fontSize(12).lineHeight(19).fontColor($r('app.color.popup_content_secondary_text'))
               }.alignItems(HorizontalAlign.Start).width('100%').padding(14)
-                .backgroundColor($r('app.color.accent_surface')).borderRadius(12)
+                .backgroundColor($r('app.color.popup_accent_content_surface')).borderRadius(12)
+                .border({ width: 1, color: $r('app.color.popup_accent_content_border') })
             }
           }.width('100%')
         }.width('100%').constraintSize({ maxHeight: popupBodyHeight(this.measuredHeight) })
