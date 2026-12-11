@@ -31,6 +31,8 @@ public func sendDirectoryTree(
     sharedSecret: String? = nil,
     networkTimeout: TimeInterval = 30,
     control: TransferControl? = nil,
+    receiveDecisionTimeout: TimeInterval = hmTransReceiveDecisionTimeout,
+    onWaitingForReceiver: (() -> Void)? = nil,
     onProgress: ProgressHandler? = nil
 ) throws {
     let sendStartedAt = Date()
@@ -73,8 +75,12 @@ public func sendDirectoryTree(
 
     try control?.waitIfNeeded()
     try sendJSONLine(meta, connection: connection)
+    onWaitingForReceiver?()
 
-    let decision: ReceiveDecision = try readJSONLine(connection: connection)
+    let decision: ReceiveDecision = try readJSONLine(
+        connection: connection,
+        totalTimeout: receiveDecisionTimeout
+    )
     treeLog.info("TREE-DECISION \(transferId, privacy: .public) accepted=\(decision.accepted) elapsed=\(Date().timeIntervalSince(sendStartedAt))")
     guard decision.accepted else {
         throw HMTransError.rejected("接收方拒绝：\(decision.reason ?? "无原因")")
@@ -106,7 +112,6 @@ public func sendDirectoryTree(
     for item in source.entries.dropFirst(resumeIndex) {
         try control?.waitIfNeeded()
         if item.entry.isDirectory { continue }
-        guard item.entry.size > 0 else { continue }
         // 闭包按值捕获基准偏移，避免在并发回调里引用可变变量。
         let base = sent
         try streamFile(
@@ -150,6 +155,8 @@ public func sendStreamingDirectoryTree(
     dedupe: Bool = false,
     networkTimeout: TimeInterval = 30,
     control: TransferControl? = nil,
+    receiveDecisionTimeout: TimeInterval = hmTransReceiveDecisionTimeout,
+    onWaitingForReceiver: (() -> Void)? = nil,
     onProgress: ProgressHandler? = nil
 ) throws {
     let sendStartedAt = Date()
@@ -194,7 +201,12 @@ public func sendStreamingDirectoryTree(
 
     try control?.waitIfNeeded()
     try sendJSONLine(meta, connection: connection)
-    let decision: ReceiveDecision = try readJSONLine(connection: connection)
+    onWaitingForReceiver?()
+    // 接收方可能要等用户点「接收」，不能沿用控制消息默认的 30 秒。
+    let decision: ReceiveDecision = try readJSONLine(
+        connection: connection,
+        totalTimeout: receiveDecisionTimeout
+    )
     guard decision.accepted else {
         throw HMTransError.rejected("接收方拒绝：\(decision.reason ?? "无原因")")
     }
@@ -352,20 +364,39 @@ struct TreeReceiveStaging {
 private struct TreeProgressState: Codable {
     let manifestSha256: String
     let completedIndex: Int
+    let entrySHA256: [String]?
 }
 
-private func loadTreeProgress(_ url: URL, manifestSha256: String) -> Int {
+private struct TreeProgress {
+    let recordedIndex: Int
+    let entrySHA256: [String]
+}
+
+private func loadTreeProgress(_ url: URL, manifestSha256: String) -> TreeProgress {
     guard let data = try? Data(contentsOf: url),
           let state = try? JSONDecoder().decode(TreeProgressState.self, from: data),
           state.manifestSha256 == manifestSha256,
           state.completedIndex >= 0 else {
-        return 0
+        return TreeProgress(recordedIndex: 0, entrySHA256: [])
     }
-    return state.completedIndex
+    var hashes = state.entrySHA256 ?? []
+    if hashes.count > state.completedIndex {
+        hashes = Array(hashes.prefix(state.completedIndex))
+    }
+    return TreeProgress(recordedIndex: state.completedIndex, entrySHA256: hashes)
 }
 
-private func saveTreeProgress(_ url: URL, manifestSha256: String, completedIndex: Int) {
-    let state = TreeProgressState(manifestSha256: manifestSha256, completedIndex: completedIndex)
+private func saveTreeProgress(
+    _ url: URL,
+    manifestSha256: String,
+    completedIndex: Int,
+    entrySHA256: [String]
+) {
+    let state = TreeProgressState(
+        manifestSha256: manifestSha256,
+        completedIndex: completedIndex,
+        entrySHA256: Array(entrySHA256.prefix(completedIndex))
+    )
     guard let data = try? JSONEncoder().encode(state) else { return }
     try? data.write(to: url, options: .atomic)
 }
@@ -419,16 +450,29 @@ func receiveDirectoryTree(
     }
 
     let stagingRootPath = staging.root
-    let resumeIndex = loadTreeProgress(staging.progressURL, manifestSha256: meta.sha256)
+    let progress = loadTreeProgress(staging.progressURL, manifestSha256: meta.sha256)
+    let resumeIndex = min(progress.recordedIndex, manifest.entries.count)
 
-    // 校验可续传前缀是否真的完整：任一条目缺失或大小不符就从该处重新开始。
-    // 完整哈希在逐条目接收阶段仍会校验一次，这里只需排除明显缺失或被截断的分片。
+    // 续传前逐条重算已落盘内容的 SHA-256，不能只比大小：
+    // 前缀文件可能被截断、替换或来自旧版本的不可靠进度。
+    // v1 清单自带哈希，旧进度缺逐条记录时可用清单补齐；
+    // v2 清单没有哈希，缺记录就无法复验，只能从可验证边界重收。
+    var expectedHashes = progress.entrySHA256
+    var verifyCount = resumeIndex
+    if treeVersion == 1 {
+        while expectedHashes.count < verifyCount {
+            expectedHashes.append(manifest.entries[expectedHashes.count].sha256 ?? "")
+        }
+    } else {
+        verifyCount = min(verifyCount, expectedHashes.count)
+    }
     var verifiedIndex = 0
-    if resumeIndex > 0 {
-        verifiedIndex = verifyTreePrefixBySize(
+    if verifyCount > 0 {
+        verifiedIndex = verifyTreePrefix(
             manifest: manifest,
             root: stagingRootPath,
-            count: min(resumeIndex, manifest.entries.count)
+            hashes: Array(expectedHashes.prefix(verifyCount)),
+            count: verifyCount
         )
     }
     if verifiedIndex == 0 {
@@ -549,15 +593,24 @@ func receiveDirectoryTree(
     }
     onProgress?(meta, receivedBytes, meta.fileSize)
     var receivedHashes: [String: String] = [:]
+    for index in 0..<verifiedIndex {
+        let entry = manifest.entries[index]
+        guard !entry.isDirectory, index < expectedHashes.count else { continue }
+        receivedHashes[entry.path] = expectedHashes[index]
+    }
+    var completedEntryHashes = Array(expectedHashes.prefix(verifiedIndex))
 
     for (index, entry) in manifest.entries.enumerated() where index >= verifiedIndex {
         let destination = stagingRootPath.appendingPathComponent(entry.path)
         if entry.isDirectory {
             // 空目录是合法条目，必须原样建出来。
             try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+            completedEntryHashes.append("")
         } else if dedupAccepted.contains(index) {
             // 已在去重阶段从本地索引物化：内容就是上次校验通过的那份，直接计入完成。
-            if let digest = dedupHashes[index] { receivedHashes[entry.path] = digest }
+            let digest = dedupHashes[index] ?? (try? sha256Hex(for: destination)) ?? ""
+            receivedHashes[entry.path] = digest
+            completedEntryHashes.append(digest)
             receivedBytes += entry.size
             onProgress?(meta, receivedBytes, meta.fileSize)
         } else {
@@ -600,22 +653,37 @@ func receiveDirectoryTree(
                     throw HMTransError.protocolError("目录树条目校验失败：\(entry.path)")
                 }
                 receivedHashes[entry.path] = result.sha256
+                completedEntryHashes.append(result.sha256)
             } else {
                 guard actual == entry.sha256 else {
                     throw HMTransError.protocolError("目录树条目校验失败：\(entry.path)")
                 }
-                if let digest = entry.sha256 { receivedHashes[entry.path] = digest }
+                let digest = entry.sha256 ?? actual
+                receivedHashes[entry.path] = digest
+                completedEntryHashes.append(digest)
             }
             receivedBytes += entry.size
             onProgress?(meta, receivedBytes, meta.fileSize)
         }
         completed = index + 1
-        saveTreeProgress(staging.progressURL, manifestSha256: meta.sha256, completedIndex: completed)
+        saveTreeProgress(
+            staging.progressURL,
+            manifestSha256: meta.sha256,
+            completedIndex: completed,
+            entrySHA256: completedEntryHashes
+        )
     }
+
+    // 发布前再按清单复验一次整个暂存树，防止接收完成后内容被截断或替换。
+    try validateStagedTree(
+        manifest: manifest,
+        root: stagingRootPath,
+        entryHashes: completedEntryHashes
+    )
 
     // 全部条目校验通过后才整体发布，用户不会看到半成品目录。
     let destination = uniqueDestinationURL(directory: outputDirectory, fileName: manifest.rootName)
-    try FileManager.default.moveItem(at: stagingRootPath, to: destination)
+    try atomicPublish(source: stagingRootPath, destination: destination)
     try? FileManager.default.removeItem(at: staging.manifestURL)
     try? FileManager.default.removeItem(at: staging.progressURL)
     // 登记本次交付内容：同一文件夹下一次发送时可跳过内容一致的条目。
@@ -630,33 +698,17 @@ func receiveDirectoryTree(
     return destination
 }
 
-/// 按大小与类型校验可续传前缀，返回从第 0 条起连续完整的条目数。
-/// 不做哈希：大目录的逐条 SHA-256 会拖过连接超时，而完整哈希在逐条目接收阶段
-/// 仍会校验一次，因此这里只需排除明显缺失或被截断的分片。
-private func verifyTreePrefixBySize(manifest: TreeManifest, root: URL, count: Int) -> Int {
+/// 按 UTF-8 内容逐条复验可续传前缀，返回从第 0 条起连续完整的条目数。
+/// 任何一条缺失、大小不符、哈希不符或缺少可信哈希都立即停止，
+/// 调用方会把该位置之后的内容全部重收。
+private func verifyTreePrefix(
+    manifest: TreeManifest,
+    root: URL,
+    hashes: [String],
+    count: Int
+) -> Int {
     var verified = 0
-    for index in 0..<count {
-        let entry = manifest.entries[index]
-        let url = root.appendingPathComponent(entry.path)
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else { break }
-        if entry.isDirectory {
-            guard isDirectory.boolValue else { break }
-        } else {
-            guard !isDirectory.boolValue,
-                  let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-                  let size = (attributes[.size] as? NSNumber)?.int64Value,
-                  size == entry.size else { break }
-        }
-        verified = index + 1
-    }
-    return verified
-}
-
-/// 返回从第 0 条起连续完整的条目数；一旦发现缺失或损坏就停止。
-private func verifyTreePrefix(manifest: TreeManifest, root: URL, count: Int) throws -> Int {
-    var verified = 0
-    for index in 0..<count {
+    for index in 0..<min(count, manifest.entries.count) {
         let entry = manifest.entries[index]
         let url = root.appendingPathComponent(entry.path)
         if entry.isDirectory {
@@ -664,12 +716,72 @@ private func verifyTreePrefix(manifest: TreeManifest, root: URL, count: Int) thr
             guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
                   isDirectory.boolValue else { break }
         } else {
-            guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+            let expected: String?
+            if index < hashes.count, !hashes[index].isEmpty {
+                expected = hashes[index]
+            } else {
+                expected = entry.sha256
+            }
+            guard let expected,
+                  let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  (attributes[.type] as? FileAttributeType) != .typeDirectory,
                   let size = (attributes[.size] as? NSNumber)?.int64Value,
                   size == entry.size,
-                  (try? sha256Hex(for: url)) == entry.sha256 else { break }
+                  (try? sha256Hex(for: url)) == expected else { break }
         }
         verified = index + 1
     }
     return verified
+}
+
+/// 发布前按清单复验整个暂存树：内容哈希、大小、类型都必须一致，
+/// 且暂存区不能有清单之外的条目。任何不一致都阻止发布。
+private func validateStagedTree(manifest: TreeManifest, root: URL, entryHashes: [String]) throws {
+    guard entryHashes.count >= manifest.entries.count else {
+        throw HMTransError.protocolError("目录树暂存校验记录不完整")
+    }
+    let expectedPaths = Set(manifest.entries.map(\.path))
+    let enumerator = FileManager.default.enumerator(
+        at: root,
+        includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+        options: []
+    )
+    while let url = enumerator?.nextObject() as? URL {
+        let relativePath: String
+        if url.path.hasPrefix(root.path + "/") {
+            relativePath = String(url.path.dropFirst(root.path.count + 1))
+        } else {
+            relativePath = url.path
+        }
+        guard expectedPaths.contains(relativePath) else {
+            throw HMTransError.protocolError("目录树暂存区存在清单外条目：\(relativePath)")
+        }
+        if (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
+            throw HMTransError.protocolError("目录树暂存区不允许符号链接：\(relativePath)")
+        }
+    }
+
+    for (index, entry) in manifest.entries.enumerated() {
+        let url = root.appendingPathComponent(entry.path)
+        if entry.isDirectory {
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
+                  isDirectory.boolValue else {
+                throw HMTransError.protocolError("目录树暂存目录缺失：\(entry.path)")
+            }
+            continue
+        }
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        guard (attributes[.type] as? FileAttributeType) != .typeDirectory,
+              let size = (attributes[.size] as? NSNumber)?.int64Value,
+              size == entry.size else {
+            throw HMTransError.protocolError("目录树暂存文件大小不符：\(entry.path)")
+        }
+        let expected = index < entryHashes.count && !entryHashes[index].isEmpty
+            ? entryHashes[index]
+            : (entry.sha256 ?? "")
+        guard !expected.isEmpty, (try? sha256Hex(for: url)) == expected else {
+            throw HMTransError.protocolError("目录树暂存文件校验失败：\(entry.path)")
+        }
+    }
 }

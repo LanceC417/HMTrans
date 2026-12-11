@@ -204,6 +204,19 @@ extension TransferViewModel {
                         senderFingerprint: senderFingerprint,
                         sharedSecret: targetSharedSecret,
                         control: control,
+                        onWaitingForReceiver: {
+                            Task { @MainActor in
+                                // 接收方可能弹窗等待用户点「接收」，先给出准确阶段提示。
+                                self?.status = "等待 \(targetDevice.deviceName) 确认接收：\(prepared.displayName)"
+                                self?.updatePreparedTransfer(
+                                    id: transferId,
+                                    fileName: prepared.displayName,
+                                    fileSize: preparedSize,
+                                    fileType: prepared.sourceKind == "folder" ? "文件夹" : fileTypeLabel(prepared.displayName),
+                                    detail: "已发出接收请求，等待对方确认"
+                                )
+                            }
+                        },
                         onProgress: { current, total in
                             guard progressThrottle.shouldPublish(
                                 id: transferId.uuidString,
@@ -346,9 +359,6 @@ extension TransferViewModel {
             }
         }.value
 
-        guard treeHasEntries(source) else {
-            throw HMTransError.system("所选文件夹为空，无法发送")
-        }
         logFlow("MAC-TREE-PREP-END", "transferId=\(transferId.uuidString)|entries=\(source.entries.count)|files=\(source.fileCount)|bytes=\(source.totalSize)|elapsed=\(Date().timeIntervalSince(prepareStartedAt))")
 
         let displaySize = source.totalSize
@@ -375,6 +385,18 @@ extension TransferViewModel {
             senderFingerprint: senderFingerprint,
             sharedSecret: targetSharedSecret,
             control: control,
+            onWaitingForReceiver: {
+                Task { @MainActor in
+                    self.status = "等待 \(targetDevice.deviceName) 确认接收：\(source.rootName)"
+                    self.updatePreparedTransfer(
+                        id: transferId,
+                        fileName: source.rootName,
+                        fileSize: source.totalSize,
+                        fileType: "文件夹",
+                        detail: "已发出接收请求，等待对方确认"
+                    )
+                }
+            },
             onProgress: { current, total in
                 guard progressThrottle.shouldPublish(
                     id: transferId.uuidString,

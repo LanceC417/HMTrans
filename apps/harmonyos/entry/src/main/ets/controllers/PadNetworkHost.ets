@@ -5,6 +5,7 @@ import { ArchiveService, SendableSource } from '../services/ArchiveService'
 import { DiscoveryService } from '../services/DiscoveryService'
 import { TcpTransferService } from '../services/TcpTransferService'
 import { TransferStore } from '../persistence/TransferStore'
+import { PairingConfirmationOutcome } from './PairingConfirmationPolicy'
 
 /** 网络控制器依赖的服务和非响应式运行时状态。 */
 export interface PadNetworkRuntimeHost {
@@ -51,6 +52,7 @@ export interface PadNetworkStateHost {
   pairingSeconds: number
   pairingTarget: DeviceInfo | undefined
   pairingInput: string
+  pairingSubmitting: boolean
   receiverEnabled: boolean
   discoveryEnabled: boolean
   autoReceiveTrustedEnabled: boolean
@@ -86,6 +88,9 @@ export interface PadNetworkActionHost {
   updateHistoryDetail(id: string, detailPrefix: string): void
   showToast(message: string): void
   confirmReceive(sender: string, fileName: string, sizeText: string): Promise<boolean>
+  /** 接收方显式确认配对；超时/拒绝必须返回非 approved，且不得建立信任。 */
+  confirmPairing(deviceName: string, platform: string, fingerprintPrefix: string,
+    timeoutMs: number): Promise<PairingConfirmationOutcome>
 }
 
 /** 按职责组合控制器所需能力，避免维护单个超大接口。 */

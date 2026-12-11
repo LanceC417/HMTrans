@@ -1,7 +1,7 @@
-import { DialogActionButton } from './AppOverlays'
+import { DialogActionButton, NativePopupHost } from './AppOverlays'
 import { uniformTypeDescriptor } from '@kit.ArkData'
 import { DeviceInfo } from '../common/Protocol'
-import { PopupPanelSurface, popupBodyHeight, popupScrimColor } from '../common/PopupMaterial'
+import { popupBodyHeight, popupWindowSize } from '../common/PopupMaterial'
 
 // 超过这个数量就不再逐台画满宽卡片：十几台设备排下去会把附近设备区撑得很长，
 // 把下方发送区挤出屏幕。改为图标网格后单台设备只占约 66vp，一屏能放两三倍数量。
@@ -40,7 +40,6 @@ export struct PadConnectionPage {
 
   // 设备数量超过阈值时改用图标网格，点击图标才展开的详情弹层状态，纯本地 UI 状态，
   // 不需要上溯给 Index 页面管理。
-  private popupSurface: PopupPanelSurface = new PopupPanelSurface()
   @Local detailWindowHeight: number = 0
   @Local showDeviceDetail: boolean = false
   @Local detailDevice: DeviceInfo | undefined = undefined
@@ -63,13 +62,15 @@ export struct PadConnectionPage {
         this.CastStatusCard()
       }
       this.FileSendSection()
+      if (this.showDeviceDetail) {
+        NativePopupHost({
+          content: () => { this.DeviceDetailContent() },
+          onBack: () => { this.showDeviceDetail = false },
+        })
+      }
     }
     .width('100%')
-    .bindContentCover(this.showDeviceDetail, this.DeviceDetailContent(), {
-      modalTransition: ModalTransition.NONE,
-      backgroundColor: Color.Transparent,
-      onDisappear: () => { this.showDeviceDetail = false },
-    })
+
   }
 
   @Builder
@@ -278,7 +279,7 @@ export struct PadConnectionPage {
     .margin({ right: 14, bottom: 6 })
     .onClick(() => {
       this.detailDevice = device
-      this.showDeviceDetail = true
+      this.openDeviceDetail()
     })
     .accessibilityText(`${device.deviceName}，${this.deviceStatus(device, state)}`)
     .accessibilityDescription('点按查看设备详情')
@@ -359,23 +360,17 @@ export struct PadConnectionPage {
     return new ColorFilter([1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0])
   }
 
+  private openDeviceDetail(): void {
+    const height = popupWindowSize(this.getUIContext()).height;
+    this.detailWindowHeight = typeof height === 'number' ? height : 0;
+    this.showDeviceDetail = true;
+  }
+
   @Builder
   private DeviceDetailContent() {
-    Stack({ alignContent: Alignment.Center }) {
-      // 与设置弹窗使用同一颜色的静态蒙版；点外部只关闭，不触发首页动作。
-      Column()
-        .width('100%').height('100%')
-        .backgroundColor(popupScrimColor())
-        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
-        .accessibilityLevel('no')
-        .hitTestBehavior(HitTestMode.Block)
-        .onClick(() => { this.showDeviceDetail = false })
-      if (this.detailDevice) {
-        this.DeviceDetailCard(this.currentDetailDevice(this.detailDevice), this.deviceState(this.detailDevice))
-      }
+    if (this.detailDevice) {
+      this.DeviceDetailCard(this.currentDetailDevice(this.detailDevice), this.deviceState(this.detailDevice))
     }
-    .width('100%').height('100%')
-    .onSizeChange((_previous, next) => { this.detailWindowHeight = Number(next.height) })
   }
 
   @Builder
@@ -446,9 +441,7 @@ export struct PadConnectionPage {
         }.width('100%').padding({ left: 8, right: 8 })
       }
     }
-    .width('86%').constraintSize({ maxWidth: 380 }).padding(20)
-    .attributeModifier(this.popupSurface)
-    .onClick(() => {})
+    .width('100%').padding(20)
   }
 
   @Builder
@@ -508,7 +501,7 @@ export struct PadConnectionPage {
       if (state === 'new') this.onPairDevice(device)
       else if (state === 'offline' || state === 'reachable' || state === 'connecting') {
         this.detailDevice = device
-        this.showDeviceDetail = true
+        this.openDeviceDetail()
       } else this.onToggleTarget(device)
     })
     .accessibilityText(`${device.deviceName}，${this.deviceStatus(device, state)}`)

@@ -1,9 +1,10 @@
 import { common } from '@kit.AbilityKit'
 import { preferences } from '@kit.ArkData'
+import { promptAction } from '@kit.ArkUI'
 import { DEFAULT_CAST_PORT, DEFAULT_PORT, DEVICE_TTL_MS, DISCOVERY_PORT, DeviceInfo, FileMeta } from '../common/Protocol'
 import { HMTRANS_SECURITY_VERSION } from '../common/PairingSecurity'
 import { nowText } from '../common/Formatters'
-import { showPopupMessage } from '../common/PopupMaterial'
+import { PopupConfirmationPanel, popupBodyHeight, popupWindowSize, showPopupMessage } from '../common/PopupMaterial'
 import {
   TransferDirection,
   TransferListItem,
@@ -18,8 +19,10 @@ import { PadPrivacyBlankPage } from '../components/PrivacyBlankPage'
 import {
   CastSettingsOverlay,
   InitializationOverlay,
+  NativePopupHost,
   NetworkDiagnosisOverlay,
   NetworkTestResultOverlay,
+  PairingConfirmationOverlay,
   PairingOverlay,
   PortEditorOverlay,
   PrivacyConsentOverlay,
@@ -36,7 +39,7 @@ import { TransferStateService } from '../services/TransferStateService'
 import { OutgoingTransferCoordinator } from '../services/OutgoingTransferCoordinator'
 import { NetworkChangeService } from '../services/NetworkChangeService'
 import { NetworkDiagnosisReport, NetworkDiagnosisService } from '../services/NetworkDiagnosisService'
-import { PadDialogService } from '../services/PadDialogService'
+import { PadDialogService, PresentPadConfirmation } from '../services/PadDialogService'
 import { DeviceIdentityService } from '../services/DeviceIdentityService'
 import { TransferNotificationActionService } from '../services/TransferNotificationActionService'
 import { TransferLiveViewDirection, TransferLiveViewService } from '../services/TransferLiveViewService'
@@ -50,6 +53,7 @@ import { PadSettingsController } from '../controllers/PadSettingsController'
 import { PadScreenCastController } from '../controllers/PadScreenCastController'
 import { PadDiagnosticController } from '../controllers/PadDiagnosticController'
 import { PadStorageController } from '../controllers/PadStorageController'
+import { PairingConfirmationOutcome } from '../controllers/PairingConfirmationPolicy'
 
 const PREFERENCES_NAME: string = 'HMTrans'
 const PRIVACY_ACCEPTED_KEY: string = 'privacyAccepted'
@@ -64,6 +68,13 @@ const MAX_HISTORY_ITEMS: number = 500
 const ENABLE_TRANSFER_LIVE_VIEW: boolean = false
 
 const MAX_PAIRING_INPUT_LENGTH: number = 6
+
+interface PadConfirmationRequest {
+  id: number
+  options: promptAction.ShowDialogOptions
+  resolve: (result: promptAction.ShowDialogSuccessResponse) => void
+  reject: (error: Error) => void
+}
 
 interface PendingUiTask {
   operation: () => void
@@ -103,6 +114,7 @@ struct Index {
   @Local pairingSeconds: number = 180
   @Local pairingTarget: DeviceInfo | undefined = undefined
   @Local pairingInput: string = ''
+  @Local pairingSubmitting: boolean = false
   @Local showPortEditor: boolean = false
   @Local draftUdpPort: string = `${DISCOVERY_PORT}`
   @Local draftTcpPort: string = `${DEFAULT_PORT}`
@@ -140,6 +152,10 @@ struct Index {
   @Local historySelectionMode: boolean = false
   @Local historySelectedIds: Array<string> = []
   @Local showPrivacyConsentDialog: boolean = false
+  @Local pairingConfirmDeviceName: string = ''
+  @Local pairingConfirmPlatform: string = ''
+  @Local pairingConfirmFingerprint: string = ''
+  @Local pairingConfirmVisible: boolean = false
   @Local contentUnlocked: boolean = false
   @Local initializationComplete: boolean = false
   @Local initializationFailed: boolean = false
@@ -156,6 +172,20 @@ struct Index {
   private outgoingCoordinator: OutgoingTransferCoordinator =
     new OutgoingTransferCoordinator(this.transferService, this.archiveService)
   private networkChangeService: NetworkChangeService = new NetworkChangeService()
+  @Local activeConfirmation: PadConfirmationRequest[] = []
+  private confirmationQueue: PadConfirmationRequest[] = []
+  private nextConfirmationId: number = 1
+  private readonly presentConfirmation: PresentPadConfirmation = (options: promptAction.ShowDialogOptions) => {
+    return new Promise<promptAction.ShowDialogSuccessResponse>((resolve, reject) => {
+      if (!this.pageActive) {
+        reject(new Error('dialog_cancelled'))
+        return
+      }
+      this.confirmationQueue.push({ id: this.nextConfirmationId++, options, resolve, reject })
+      this.presentNextConfirmation()
+    })
+  }
+
   private dialogService: PadDialogService = new PadDialogService()
   private deviceIdentityService: DeviceIdentityService = new DeviceIdentityService()
   private networkDiagnosisService: NetworkDiagnosisService = new NetworkDiagnosisService()
@@ -187,6 +217,8 @@ struct Index {
   private pendingUiTasks: Array<PendingUiTask> = []
   private privacyAccepted: boolean = false
   private privacyConsentResolver?: (agreed: boolean) => void
+  private pairingConfirmResolver?: (outcome: PairingConfirmationOutcome) => void
+  private pairingConfirmTimer?: number
   deviceId: string = ''
   identityFingerprint: string = ''
   trustedFingerprints: Map<string, string> = new Map()
@@ -240,6 +272,7 @@ struct Index {
 
   aboutToDisappear(): void {
     this.pageActive = false
+    this.rejectOutstandingConfirmations()
     this.network().clearLifecycleTimers()
     this.transfers().clearLifecycleTimers()
     this.notificationActionService.unregister(this.abilityContext())
@@ -249,6 +282,8 @@ struct Index {
       clearInterval(this.pairingTimer)
       this.pairingTimer = undefined
     }
+    // 页面销毁时不能留下悬挂的配对确认；按拒绝结束，不建立信任。
+    this.finishPairingConfirmation('denied')
     if (this.persistenceTimer !== undefined) {
       clearTimeout(this.persistenceTimer)
       this.persistenceTimer = undefined
@@ -284,6 +319,12 @@ struct Index {
           onResolve: (agreed: boolean) => this.resolvePrivacyConsent(agreed),
         })
       }
+      ForEach(this.activeConfirmation, (request: PadConfirmationRequest) => {
+        NativePopupHost({
+          content: () => { this.ConfirmationBody(request) },
+          onBack: () => { this.finishConfirmation(request.id, -1) },
+        })
+      }, (request: PadConfirmationRequest) => String(request.id))
     }
     .width('100%')
     .height('100%')
@@ -331,9 +372,19 @@ struct Index {
         PairingOverlay({
           deviceName: this.pairingTarget.deviceName,
           input: this.pairingInput,
+          waiting: this.pairingSubmitting,
           onInputChanged: (value: string) => { this.pairingInput = value.replace(/\D/g, '').substring(0, MAX_PAIRING_INPUT_LENGTH) },
           onCancel: () => { this.pairingTarget = undefined; this.pairingInput = '' },
           onSubmit: () => this.network().submitPairing(),
+        })
+      }
+      if (this.pairingConfirmVisible) {
+        PairingConfirmationOverlay({
+          deviceName: this.pairingConfirmDeviceName,
+          platform: this.pairingConfirmPlatform,
+          fingerprintPrefix: this.pairingConfirmFingerprint,
+          onDeny: () => this.finishPairingConfirmation('denied'),
+          onApprove: () => this.finishPairingConfirmation('approved'),
         })
       }
       if (this.showPortEditor) {
@@ -514,9 +565,45 @@ struct Index {
     })
   }
 
+  @Builder
+  private ConfirmationBody(request: PadConfirmationRequest) {
+    PopupConfirmationPanel({
+      options: request.options,
+      bodyMaxHeight: this.confirmationBodyHeight(),
+      choose: (index: number) => { this.finishConfirmation(request.id, index) },
+    })
+  }
+
+  private confirmationBodyHeight(): number {
+    const height = popupWindowSize(this.getUIContext()).height
+    return popupBodyHeight(typeof height === 'number' ? height : 0)
+  }
+
+  private presentNextConfirmation(): void {
+    if (!this.pageActive || this.activeConfirmation.length !== 0) return
+    const next = this.confirmationQueue.shift()
+    if (next !== undefined) this.activeConfirmation = [next]
+  }
+
+  private finishConfirmation(id: number, index: number): void {
+    const current = this.activeConfirmation[0]
+    if (current === undefined || current.id !== id) return
+    this.activeConfirmation = []
+    if (index < 0) current.reject(new Error('dialog_cancelled'))
+    else current.resolve({ index })
+    this.presentNextConfirmation()
+  }
+
+  private rejectOutstandingConfirmations(): void {
+    const pending: PadConfirmationRequest[] = this.activeConfirmation.concat(this.confirmationQueue)
+    this.activeConfirmation = []
+    this.confirmationQueue = []
+    pending.forEach((request: PadConfirmationRequest) => { request.reject(new Error('dialog_cancelled')) })
+  }
+
   private confirmClearHistory(): void {
     this.dialogService.confirm(
-      this.getUIContext(),
+      this.presentConfirmation,
       '清除临时传输空间？',
       '将清除未完成任务的临时分片，不会删除已完成文件和历史记录。',
       '确认清除',
@@ -524,6 +611,7 @@ struct Index {
       if (confirmed) {
         this.storageController.clearTemporaryStorage().catch((err: Error) => {
           this.statusText = `临时空间清理失败：${errorText(err)}`
+          this.showToast('临时空间清理失败，请查看状态栏原因后重试')
         })
       }
     })
@@ -534,11 +622,52 @@ struct Index {
   }
 
   confirmCancellation(title: string, message: string): Promise<number> {
-    return this.dialogService.cancellationPolicy(this.getUIContext(), title, message)
+    return this.dialogService.cancellationPolicy(this.presentConfirmation, title, message)
   }
 
   confirmReceive(sender: string, fileName: string, sizeText: string): Promise<boolean> {
-    return this.dialogService.confirmReceive(this.getUIContext(), sender, fileName, sizeText)
+    return this.dialogService.confirmReceive(this.presentConfirmation, sender, fileName, sizeText)
+  }
+
+  /**
+   * 接收方显式确认配对：必须由页面内 Overlay 呈现，不能自动同意。
+   * 超时、关闭页面或新的请求到来都会以 denied/timeout 结束，且不会建立信任。
+   */
+  confirmPairing(deviceName: string, platform: string, fingerprintPrefix: string,
+    timeoutMs: number): Promise<PairingConfirmationOutcome> {
+    return new Promise<PairingConfirmationOutcome>((resolve: (outcome: PairingConfirmationOutcome) => void) => {
+      this.runOnUi(() => {
+        if (this.pairingConfirmResolver !== undefined) {
+          // 旧请求尚未确认就被新请求覆盖：旧请求按拒绝结束，避免对端无限等待。
+          this.finishPairingConfirmation('denied')
+        }
+        this.pairingConfirmResolver = resolve
+        this.pairingConfirmDeviceName = deviceName
+        this.pairingConfirmPlatform = platform
+        this.pairingConfirmFingerprint = fingerprintPrefix
+        this.pairingConfirmVisible = true
+        const waitMs = timeoutMs > 0 ? timeoutMs : 1000
+        this.pairingConfirmTimer = setTimeout(() => {
+          this.finishPairingConfirmation('timeout')
+        }, waitMs)
+      })
+    })
+  }
+
+  private finishPairingConfirmation(outcome: PairingConfirmationOutcome): void {
+    if (this.pairingConfirmTimer !== undefined) {
+      clearTimeout(this.pairingConfirmTimer)
+      this.pairingConfirmTimer = undefined
+    }
+    const resolver = this.pairingConfirmResolver
+    this.pairingConfirmResolver = undefined
+    this.pairingConfirmVisible = false
+    this.pairingConfirmDeviceName = ''
+    this.pairingConfirmPlatform = ''
+    this.pairingConfirmFingerprint = ''
+    if (resolver !== undefined) {
+      resolver(outcome)
+    }
   }
 
   private confirmDeleteHistoryItem(item: TransferListItem): void {
@@ -652,14 +781,14 @@ struct Index {
   }
 
   private confirmHistoryMutation(title: string, message: string, action: () => void): void {
-    this.dialogService.confirm(this.getUIContext(), title, message).then((confirmed: boolean) => {
+    this.dialogService.confirm(this.presentConfirmation, title, message).then((confirmed: boolean) => {
       if (confirmed) action()
     })
   }
 
   private confirmForgetDevice(device: DeviceInfo): void {
     this.dialogService.confirm(
-      this.getUIContext(),
+      this.presentConfirmation,
       `移除 ${device.deviceName}？`,
       '将删除本机保存的配对关系；下次连接需要重新输入六位配对码。传输历史不会被删除。',
       '移除设备',
@@ -1130,10 +1259,16 @@ struct Index {
       this.portText = '51888'
       await this.saveTarget()
     }
-    await this.padPreferencesService.saveTrust(this.abilityContext(), this.trustedDeviceIds,
-      this.trustedFingerprints, this.trustedSharedSecrets, this.trustedSecurityVersions)
-    await this.transferStore.removeDevice(deviceId)
-    this.statusText = statusMessage
+    try {
+      await this.padPreferencesService.saveTrust(this.abilityContext(), this.trustedDeviceIds,
+        this.trustedFingerprints, this.trustedSharedSecrets, this.trustedSecurityVersions)
+      await this.transferStore.removeDevice(deviceId)
+      this.statusText = statusMessage
+    } catch (err) {
+      // 内存信任已经移除，但持久化失败时不能谎报成功：提示重启后可能恢复。
+      this.statusText = `已在本机移除信任，但保存失败：${errorText(err)}（重启后可能恢复）`
+      this.showToast('移除信任保存失败，请重试')
+    }
   }
 
   async rememberDevice(device: DeviceInfo): Promise<void> {

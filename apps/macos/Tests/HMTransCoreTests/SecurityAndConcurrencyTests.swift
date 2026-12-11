@@ -109,7 +109,8 @@ func stalledPeerTimesOut() async throws {
             fileURL: source,
             host: "127.0.0.1",
             port: port,
-            networkTimeout: 0.2
+            networkTimeout: 0.2,
+            receiveDecisionTimeout: 0.2
         )
     }
     #expect(started.duration(to: .now) < .seconds(2))
@@ -129,9 +130,9 @@ func stalledControlLineDoesNotBlockAnotherConnection() async throws {
         outputDirectory: root.path,
         onPairingRequest: { request in
             guard request.targetDeviceId == "mac", request.targetFingerprint == "mac-fingerprint" else { return nil }
-            return PairingAuthorization(code: "246810") { _ in }
+            return .authorize(PairingAuthorization(code: "246810") { _ in })
         },
-        shouldAccept: { _ in false },
+        shouldAccept: { _ in .reject(reason: "user_rejected") },
         onConnectionResult: { _ in }
     )
     defer { receiver.stop() }
@@ -245,7 +246,7 @@ func interruptedReceiveReportsExactTransferID() async throws {
     let transferID = UUID().uuidString
     let errorBox = ReceiveErrorBox()
     let receiver = PersistentFileReceiver()
-    try receiver.start(port: port, outputDirectory: root.path, shouldAccept: { _ in true }) { result in
+    try receiver.start(port: port, outputDirectory: root.path, shouldAccept: { _ in .accept }) { result in
         if case .failure(let error) = result { errorBox.store(error) }
     }
     defer { receiver.stop() }
@@ -295,9 +296,9 @@ func pairingRequiresCurrentCode() async throws {
             guard request.requesterFingerprint == "fingerprint",
                   request.targetDeviceId == "mac", request.targetFingerprint == "mac-fingerprint"
             else { return nil }
-            return PairingAuthorization(code: "246810") { _ in }
+            return .authorize(PairingAuthorization(code: "246810") { _ in })
         },
-        shouldAccept: { _ in false },
+        shouldAccept: { _ in .reject(reason: "user_rejected") },
         onConnectionResult: { _ in }
     )
     defer { receiver.stop() }
@@ -343,7 +344,7 @@ func unpairRequiresTrustedIdentityAndTarget() async throws {
             else { return false }
             return hmTransSecureHexEquals($0.signature, expected)
         },
-        shouldAccept: { _ in false },
+        shouldAccept: { _ in .reject(reason: "user_rejected") },
         onConnectionResult: { _ in }
     )
     defer { receiver.stop() }
@@ -410,10 +411,10 @@ func twoDevicesReceiveDifferentFilesConcurrently() async throws {
     let portB = UInt16.random(in: 54_000...57_000)
     let receiverA = PersistentFileReceiver(); let receiverB = PersistentFileReceiver()
     let boxA = ReceivedURLBox(); let boxB = ReceivedURLBox()
-    try receiverA.start(port: portA, outputDirectory: outputA.path, shouldAccept: { _ in true }) { result in
+    try receiverA.start(port: portA, outputDirectory: outputA.path, shouldAccept: { _ in .accept }) { result in
         if case .success(let file) = result { boxA.append(file) }
     }
-    try receiverB.start(port: portB, outputDirectory: outputB.path, shouldAccept: { _ in true }) { result in
+    try receiverB.start(port: portB, outputDirectory: outputB.path, shouldAccept: { _ in .accept }) { result in
         if case .success(let file) = result { boxB.append(file) }
     }
     defer { receiverA.stop(); receiverB.stop() }

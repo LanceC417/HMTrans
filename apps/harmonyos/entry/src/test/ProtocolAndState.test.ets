@@ -5,6 +5,7 @@ import { DeviceInfo, FileMeta, LinkWatchFrame, TreeEntryResult, linkWatchAuthent
 import { HMTDocumentPicker, PadTransferController, PadTransferHost } from '../main/ets/controllers/PadTransferController'
 import { PadNetworkController } from '../main/ets/controllers/PadNetworkController'
 import { PadNetworkHost } from '../main/ets/controllers/PadNetworkHost'
+import { PairingConfirmationOutcome } from '../main/ets/controllers/PairingConfirmationPolicy'
 import { DiscoveryCallbacks, DiscoveryService } from '../main/ets/services/DiscoveryService'
 import { ArchiveDirectorySummary, ArchiveService, ArchiveStorage, SendableSource } from '../main/ets/services/ArchiveService'
 import { DropUriService } from '../main/ets/services/DropUriService'
@@ -264,6 +265,7 @@ class NetworkTestHost implements PadNetworkHost {
   pairingSeconds: number = 0
   pairingTarget: DeviceInfo | undefined = undefined
   pairingInput: string = ''
+  pairingSubmitting: boolean = false
   receiverEnabled: boolean = false
   discoveryEnabled: boolean = true
   autoReceiveTrustedEnabled: boolean = false
@@ -308,6 +310,10 @@ class NetworkTestHost implements PadNetworkHost {
   updateHistoryDetail(_id: string, _detailPrefix: string): void {}
   showToast(_message: string): void {}
   async confirmReceive(_sender: string, _fileName: string, _sizeText: string): Promise<boolean> { return false }
+
+  // 测试环境禁止自动同意配对：默认拒绝，需要批准的用例可覆写。
+  async confirmPairing(_deviceName: string, _platform: string, _fingerprintPrefix: string,
+    _timeoutMs: number): Promise<PairingConfirmationOutcome> { return 'denied' }
 }
 
 class FailingNetworkDiscovery extends RecordingNetworkDiscovery {

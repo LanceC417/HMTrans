@@ -1,4 +1,5 @@
 import pasteboard from '@ohos.pasteboard'
+import { bundleManager } from '@kit.AbilityKit'
 import { deviceInfo } from '@kit.BasicServicesKit'
 import { TransferStore } from '../persistence/TransferStore'
 import { errorText } from '../common/ErrorText'
@@ -25,7 +26,7 @@ export class DiagnosticService {
   async copy(snapshot: PadDiagnosticSnapshot, store: TransferStore): Promise<void> {
     const errors = (await store.recentDiagnosticSummary()).map((value: string) => this.redact(value)).join('\n')
     const report = `HM互传诊断信息
-应用版本：0.3.3
+应用版本：${this.applicationVersion()}
 系统版本：${deviceInfo.osFullName}
 接收服务：${snapshot.receiverReady ? '运行正常' : '已关闭或异常'}
 自动发现：${snapshot.discoveryEnabled ? '已开启' : '已关闭'}
@@ -47,8 +48,25 @@ ${errors.length > 0 ? errors : '无'}`
     }
   }
 
+  /** 真实读取安装包版本，失败时如实显示未知，不再硬编码历史版本号。 */
+  private applicationVersion(): string {
+    try {
+      const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT)
+      const versionName = info.versionName ?? ''
+      const versionCode = info.versionCode
+      return versionName.length > 0 ? `${versionName} (${versionCode})` : `build ${versionCode}`
+    } catch (_) {
+      return '未知'
+    }
+  }
+
   private redact(value: string): string {
     return value.replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, '<local-ip>')
-      .replace(/\/(?:Users|data|storage)\/[^\s,;]+/g, '<local-path>')
+      // 只匹配标准完整或压缩 IPv6，避免把 20:24:31 之类的时间戳误判成地址。
+      .replace(/\b(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}\b/g, '<local-ipv6>')
+      .replace(/\b(?:[0-9a-fA-F]{1,4}:){1,7}:(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){0,6})?/g, '<local-ipv6>')
+      .replace(/\/(?:Users|data|storage|private|var|sdcard)\/[^\s,;]+/g, '<local-path>')
+      // 指纹、SHA-256、配对密钥等长十六进制串一律视为敏感值。
+      .replace(/\b[0-9a-fA-F]{32,}\b/g, '<hex>')
   }
 }

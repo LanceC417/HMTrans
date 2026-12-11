@@ -187,11 +187,13 @@ export class PadTransferController {
       const uris = this.dropUriService.extract(event)
       if (uris.length === 0) {
         this.host.statusText = '拖拽内容没有可读取的文件地址'
+        this.host.showToast('拖拽内容没有可读取的文件地址')
         return
       }
       this.sendUris(uris)
     } catch (err) {
       this.host.statusText = `拖拽读取失败：${errorText(err)}`
+      this.host.showToast('拖拽读取失败，请改用文件选择或重新拖拽')
     }
   }
 
@@ -278,7 +280,12 @@ export class PadTransferController {
       .then((policy: number) => {
         if (policy !== 1 && policy !== 2) return
         this.cancelTransfer(item)
-        if (policy === 2) this.deleteRecoverableArtifact(item)
+        if (policy === 2) {
+          this.deleteRecoverableArtifact(item)
+          this.host.showToast('已取消传输并删除可恢复数据')
+        } else {
+          this.host.showToast('已取消传输，可恢复分片已保留')
+        }
       })
   }
 
@@ -291,6 +298,8 @@ export class PadTransferController {
         this.cancelTransfer(row)
         if (policy === 2) this.deleteRecoverableArtifact(row)
       })
+      this.host.showToast(policy === 2 ? `已取消整组 ${rows.length} 个任务并删除可恢复数据`
+        : `已取消整组 ${rows.length} 个任务，可恢复分片已保留`)
     })
   }
 
@@ -298,6 +307,10 @@ export class PadTransferController {
     const stagingRoot = `${this.host.abilityContext().filesDir}/HMTrans/Staging`
     this.stagingStorageService.removeRecursively(`${stagingRoot}/${item.id}.part`)
     this.stagingStorageService.removeRecursively(`${stagingRoot}/${item.id}.meta.json`)
+    this.stagingStorageService.removeRecursively(`${stagingRoot}/${item.id}.part.blocks.jsonl`)
+    this.stagingStorageService.removeRecursively(`${stagingRoot}/${item.id}-tree`)
+    this.stagingStorageService.removeRecursively(`${stagingRoot}/${item.id}-tree.manifest.json`)
+    this.stagingStorageService.removeRecursively(`${stagingRoot}/${item.id}-tree.progress.json`)
     const source = item.stagingPath
     if (source && !this.host.currentTransfers.some((row: TransferListItem) => row.stagingPath === source)) {
       this.stagingStorageService.removeRecursively(source)
@@ -346,6 +359,15 @@ export class PadTransferController {
     const attempt = this.automaticResumeAttempts.get(id) ?? 0
     if (attempt >= MAX_AUTOMATIC_RESUME_ATTEMPTS) {
       logFlow('OUT-RESUME-GIVEUP', `transferId=${id}|attempts=${attempt}`)
+      // 退避耗尽必须收敛为可见失败，不能把任务永久留在「等待重连」造成假象。
+      const item = this.host.currentTransfers.find((row: TransferListItem) => row.id === id)
+      if (item && item.state === TransferState.Waiting) {
+        const detail = `等待重连已重试 ${attempt} 次仍未成功，请确认 Mac 已开启接收服务后重新发送`
+        this.completeTransfer(id, false, detail)
+        this.host.statusText = detail
+        this.host.showToast('自动重试已耗尽，传输未完成')
+      }
+      this.automaticResumeAttempts.delete(id)
       return
     }
     const delay = AUTOMATIC_RESUME_DELAYS_MS[Math.min(attempt, AUTOMATIC_RESUME_DELAYS_MS.length - 1)]

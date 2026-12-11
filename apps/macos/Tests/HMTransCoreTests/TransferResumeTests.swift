@@ -54,7 +54,7 @@ func interruptedTransferResumes() async throws {
     let port = UInt16.random(in: 58_000...60_000)
     let receiver = PersistentFileReceiver()
     let receivedBox = ReceivedBox()
-    try receiver.start(port: port, outputDirectory: outputDirectory.path, shouldAccept: { _ in true }) { result in
+    try receiver.start(port: port, outputDirectory: outputDirectory.path, shouldAccept: { _ in .accept }) { result in
         if case .success(let file) = result { receivedBox.record(file) }
     }
     defer { receiver.stop() }

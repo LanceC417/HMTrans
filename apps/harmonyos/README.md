@@ -71,7 +71,7 @@ entry/build/default/outputs/default/entry-default-signed.hap
 entry/build/development/outputs/default/entry-default-signed.hap
 ```
 
-上传前运行 `python3 scripts/check-release-acl.py`，核对市场 APP 包与 `marketRelease` 发布 Profile 的 ACL 一致性。新增受限权限后，应先在 AGC 申请并重新生成发布 Profile，再重新打包。
+每次上传前先重新 `assembleApp`，再运行 `python3 scripts/check-release-acl.py --artifact <signed.app>` 核对产物版本与发布 Profile 的 ACL。权限规则、AGC 核对事项和错误处理集中在[权限与签名说明](../../docs/ACL权限说明.md)。不要使用测试 HAP 或旧缓存产物提交市场。
 更新已上架应用时，新 Profile 应继续绑定原发布证书；重新生成 `.p12` 或选择新发布证书可能导致旧版无法覆盖升级。更换签名文件后，在 DevEco Studio 的 `Project Structure > Signing Configs` 中重新选择文件、填写原密钥别名和密码，并点击 `Sync Now`，不要手动复制已加密的密码字段。
 
 真机安装建议选择 `development` Product，并在 DevEco Studio 中为目标设备生成包含其 UDID 的调试签名 Profile，再 Run 到设备。Pura X View 在系统中属于 `phone`；仅有 `tablet` 的 HAP 不能安装。`default` 的应用市场签名包不能通过 HDC 侧载。

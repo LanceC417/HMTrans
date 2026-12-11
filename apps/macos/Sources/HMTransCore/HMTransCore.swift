@@ -7,6 +7,9 @@ public let defaultPort: UInt16 = 51888
 public let defaultChunkSize = 1_048_576
 public let discoveryPort: UInt16 = 51889
 public let hmTransProtocolVersion = "0.2.0"
+/// 发送端等待接收方「是否接收」决定的时限。接收方可能弹出系统确认框（最长 600 秒），
+/// 控制消息默认 30 秒会让发送端先超时；这里与接收方弹窗时限对齐并留出网络余量。
+public let hmTransReceiveDecisionTimeout: TimeInterval = 620
 
 private let coreLog = Logger(subsystem: "com.linksc.hmtrans", category: "transfer")
 
@@ -48,7 +51,9 @@ public func requestPairing(
     )
     defer { connection.cancel() }
     try sendJSONLine(initiator.request, connection: connection)
-    let challenge: PairingChallenge = try readJSONLine(connection: connection)
+    // 接收方现在必须由用户显式确认后才发挑战；用户思考时间可能接近配对码窗口（180 秒），
+    // 不能沿用控制消息默认的 30 秒等待，否则发送端会在用户点「允许配对」前先超时。
+    let challenge: PairingChallenge = try readJSONLine(connection: connection, totalTimeout: 190)
     let (confirmation, sharedSecret) = try initiator.answer(challenge)
     try sendJSONLine(confirmation, connection: connection)
     let response: PairingResponse = try readJSONLine(connection: connection)
@@ -149,6 +154,8 @@ public func sendFile(
     sharedSecret: String? = nil,
     networkTimeout: TimeInterval = 30,
     control: TransferControl? = nil,
+    receiveDecisionTimeout: TimeInterval = hmTransReceiveDecisionTimeout,
+    onWaitingForReceiver: (() -> Void)? = nil,
     onProgress: ProgressHandler? = nil
 ) throws {
     try control?.waitIfNeeded()
@@ -195,8 +202,13 @@ public func sendFile(
 
     try control?.waitIfNeeded()
     try sendJSONLine(meta, connection: connection)
+    onWaitingForReceiver?()
 
-    let decision: ReceiveDecision = try readJSONLine(connection: connection)
+    // 接收方可能要等用户点「接收」，不能沿用控制消息默认的 30 秒。
+    let decision: ReceiveDecision = try readJSONLine(
+        connection: connection,
+        totalTimeout: receiveDecisionTimeout
+    )
     guard decision.accepted else {
         throw HMTransError.rejected("接收方拒绝：\(decision.reason ?? "无原因")")
     }
@@ -314,6 +326,10 @@ public final class PersistentFileReceiver: @unchecked Sendable {
     private var treeCatalog: TreeContentCatalog = .shared
     /// 配对请求频控：按 requesterDeviceId 限 5 次/分钟，防止六位码暴力尝试阻塞服务。
     private var pairingAttempts: [String: [Date]] = [:]
+    /// 配对确认失败记录：证明错误也消耗尝试预算，达到阈值后短期封禁该来源。
+    private var pairingFailures: [String: [Date]] = [:]
+    /// 达到失败阈值后的封禁截止时间；封禁期内直接拒绝，不再进行密钥派生。
+    private var pairingBlockedUntil: [String: Date] = [:]
 
     public init() {}
 
@@ -345,6 +361,32 @@ public final class PersistentFileReceiver: @unchecked Sendable {
     public func setTreeEntrySecretProvider(_ provider: (@Sendable (FileMeta) -> String?)?) {
         lock.lock()
         treeEntrySecretProvider = provider
+        lock.unlock()
+    }
+
+    /// 记录一次配对确认失败；达到窗口阈值后短期封禁该来源，封禁期内不再派生密钥。
+    private func recordPairingFailure(_ requesterDeviceID: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = Date()
+        var failures = (pairingFailures[requesterDeviceID] ?? [])
+            .filter { now.timeIntervalSince($0) < PairingThrottle.failureWindow }
+        failures.append(now)
+        if failures.count >= PairingThrottle.maxFailuresPerWindow {
+            pairingFailures.removeValue(forKey: requesterDeviceID)
+            pairingBlockedUntil[requesterDeviceID] = now.addingTimeInterval(PairingThrottle.blockDuration)
+        } else {
+            pairingFailures[requesterDeviceID] = failures
+        }
+        trimPairingMap(&pairingFailures, recency: { $0.last ?? .distantPast })
+        trimPairingMap(&pairingBlockedUntil, recency: { $0 })
+    }
+
+    private func clearPairingThrottle(_ requesterDeviceID: String) {
+        lock.lock()
+        pairingAttempts.removeValue(forKey: requesterDeviceID)
+        pairingFailures.removeValue(forKey: requesterDeviceID)
+        pairingBlockedUntil.removeValue(forKey: requesterDeviceID)
         lock.unlock()
     }
 
@@ -591,29 +633,37 @@ public final class PersistentFileReceiver: @unchecked Sendable {
                     self.lock.unlock()
                     let targetBound = boundSelfId.isEmpty || request.targetDeviceId == boundSelfId
                     let bindingCompatible = compatible && targetBound
-                    var rateLimited = false
+                    var pairingBlocked = false
                     if bindingCompatible {
                         self.lock.lock()
-                        var attempts = self.pairingAttempts[request.requesterDeviceId] ?? []
                         let now = Date()
-                        attempts = attempts.filter { now.timeIntervalSince($0) < 60 }
-                        if attempts.count >= 5 {
-                            rateLimited = true
+                        let attemptCutoff = now.addingTimeInterval(-PairingThrottle.attemptWindow)
+                        let failureCutoff = now.addingTimeInterval(-PairingThrottle.failureWindow)
+                        self.pairingAttempts = self.pairingAttempts
+                            .mapValues { $0.filter { $0 > attemptCutoff } }
+                            .filter { !$0.value.isEmpty }
+                        self.pairingFailures = self.pairingFailures
+                            .mapValues { $0.filter { $0 > failureCutoff } }
+                            .filter { !$0.value.isEmpty }
+                        self.pairingBlockedUntil = self.pairingBlockedUntil.filter { $0.value > now }
+                        if let until = self.pairingBlockedUntil[request.requesterDeviceId], until > now {
+                            pairingBlocked = true
                         } else {
-                            attempts.append(now)
-                            self.pairingAttempts[request.requesterDeviceId] = attempts
-                            if self.pairingAttempts.count > 1024 {
-                                if let oldestKey = self.pairingAttempts.min(by: { ($0.value.last ?? .distantPast) < ($1.value.last ?? .distantPast) })?.key {
-                                    self.pairingAttempts.removeValue(forKey: oldestKey)
-                                }
+                            var attempts = self.pairingAttempts[request.requesterDeviceId] ?? []
+                            if attempts.count >= PairingThrottle.maxAttemptsPerWindow {
+                                pairingBlocked = true
+                                self.pairingBlockedUntil[request.requesterDeviceId] = now.addingTimeInterval(PairingThrottle.blockDuration)
+                            } else {
+                                attempts.append(now)
+                                self.pairingAttempts[request.requesterDeviceId] = attempts
                             }
                         }
-                        let cutoff = now.addingTimeInterval(-60)
-                        self.pairingAttempts = self.pairingAttempts.mapValues { $0.filter { $0 > cutoff } }
-                            .filter { !$0.value.isEmpty }
+                        trimPairingMap(&self.pairingAttempts, recency: { $0.last ?? .distantPast })
+                        trimPairingMap(&self.pairingFailures, recency: { $0.last ?? .distantPast })
+                        trimPairingMap(&self.pairingBlockedUntil, recency: { $0 })
                         self.lock.unlock()
                     }
-                    if rateLimited {
+                    if pairingBlocked {
                         try sendJSONLine(PairingChallenge(
                             accepted: false,
                             requestId: request.requestId,
@@ -621,18 +671,40 @@ public final class PersistentFileReceiver: @unchecked Sendable {
                         ), connection: blocking)
                         return
                     }
-                    guard bindingCompatible, let authorization = onPairingRequest?(request) else {
+                    guard bindingCompatible else {
                         try sendJSONLine(PairingChallenge(
                             accepted: false,
                             requestId: request.requestId,
-                            reason: bindingCompatible ? "pairing_code_expired" : "protocol_incompatible"
+                            reason: "protocol_incompatible"
                         ), connection: blocking)
                         return
+                    }
+                    guard let decision = onPairingRequest?(request) else {
+                        try sendJSONLine(PairingChallenge(
+                            accepted: false,
+                            requestId: request.requestId,
+                            reason: "pairing_code_expired"
+                        ), connection: blocking)
+                        return
+                    }
+                    let authorization: PairingAuthorization
+                    switch decision {
+                    case .reject(let reason):
+                        // 拒绝/取消/超时都必须明确回绝，且不消耗密钥派生。
+                        try sendJSONLine(PairingChallenge(
+                            accepted: false,
+                            requestId: request.requestId,
+                            reason: sanitizedReason(reason, fallback: "pairing_rejected")
+                        ), connection: blocking)
+                        return
+                    case .authorize(let value):
+                        authorization = value
                     }
                     let responder: PairingResponderState
                     do {
                         responder = try PairingResponderState(request: request, code: authorization.code)
                     } catch {
+                        self.recordPairingFailure(request.requesterDeviceId)
                         try sendJSONLine(PairingChallenge(
                             accepted: false,
                             requestId: request.requestId,
@@ -642,11 +714,22 @@ public final class PersistentFileReceiver: @unchecked Sendable {
                     }
                     try sendJSONLine(responder.challenge, connection: blocking)
                     let confirmation: PairingConfirmation = try readJSONLine(connection: blocking)
-                    let accepted = responder.accepts(confirmation)
-                    if accepted { authorization.establish(sharedSecret: responder.masterSecret) }
+                    var accepted = responder.accepts(confirmation)
+                    var failureReason = "invalid_pairing_code"
+                    if accepted && responder.challenge.isExpired() {
+                        // 挑战只在短窗口内有效：即使证明正确，超时也不再建立新信任。
+                        accepted = false
+                        failureReason = "pairing_timeout"
+                    }
+                    if accepted {
+                        authorization.establish(sharedSecret: responder.masterSecret)
+                        self.clearPairingThrottle(request.requesterDeviceId)
+                    } else {
+                        self.recordPairingFailure(request.requesterDeviceId)
+                    }
                     try sendJSONLine(PairingResponse(
                         accepted: accepted,
-                        reason: accepted ? nil : "invalid_pairing_code"
+                        reason: accepted ? nil : failureReason
                     ), connection: blocking)
                     return
                 }
@@ -735,6 +818,7 @@ private func removeStagingFiles(transferID: String) {
     )
     let staging = root.appendingPathComponent("HMTrans/Staging", isDirectory: true)
     try? FileManager.default.removeItem(at: staging.appendingPathComponent(safeID).appendingPathExtension("part"))
+    try? FileManager.default.removeItem(at: staging.appendingPathComponent("\(safeID).part.blocks.jsonl"))
     try? FileManager.default.removeItem(at: staging.appendingPathComponent(safeID).appendingPathExtension("meta.json"))
     // 目录树暂存：重建中的目录树、清单与续传进度。
     try? FileManager.default.removeItem(
@@ -750,6 +834,37 @@ private func removeStagingFiles(transferID: String) {
 
 private struct IncomingEnvelope: Decodable {
     let type: String
+}
+
+/// 配对尝试的本地边界。数值是产品约束而非可调性能参数：
+/// 60 秒内最多 5 次新请求、300 秒内最多 5 次确认失败，超出后封禁 300 秒。
+private enum PairingThrottle {
+    static let attemptWindow: TimeInterval = 60
+    static let maxAttemptsPerWindow = 5
+    static let failureWindow: TimeInterval = 300
+    static let maxFailuresPerWindow = 5
+    static let blockDuration: TimeInterval = 300
+}
+
+/// 把内部原因码规范化为可上线传输的短文本：去控制字符、截断、空值回退。
+func sanitizedReason(_ reason: String, fallback: String) -> String {
+    let filtered = reason.unicodeScalars.filter { scalar in
+        scalar.value >= 0x20 && scalar.value != 0x7F
+    }
+    var text = String(String.UnicodeScalarView(filtered)).trimmingCharacters(in: .whitespacesAndNewlines)
+    if text.isEmpty { text = fallback }
+    if text.utf8.count > 256 {
+        text = String(text.prefix(80)) + "…"
+    }
+    return text
+}
+
+/// 频控表有界：超过容量时淘汰最久未活动的键，避免伪造设备 ID 造成内存增长。
+private func trimPairingMap<V>(_ map: inout [String: V], limit: Int = 1024, recency: (V) -> Date) {
+    while map.count > limit {
+        guard let oldest = map.min(by: { recency($0.value) < recency($1.value) })?.key else { break }
+        map.removeValue(forKey: oldest)
+    }
 }
 
 private final class ListenerBox: @unchecked Sendable {
@@ -932,6 +1047,7 @@ final class BlockingNetworkConnection: @unchecked Sendable {
         fileSize: Int64,
         startingOffset: Int64 = 0,
         chunkSize: Int = defaultChunkSize,
+        onData: ((Data) -> Void)? = nil,
         onProgress: ProgressHandler?
     ) throws {
         if startingOffset == 0 {
@@ -953,8 +1069,9 @@ final class BlockingNetworkConnection: @unchecked Sendable {
 
         if !inbox.isEmpty, remaining > 0 {
             let count = min(inbox.count, Int(remaining))
-            let chunk = inbox.prefix(count)
+            let chunk = Data(inbox.prefix(count))
             try handle.write(contentsOf: chunk)
+            onData?(chunk)
             inbox.removeSubrange(..<inbox.index(inbox.startIndex, offsetBy: count))
             remaining -= Int64(count)
             received += Int64(count)
@@ -965,6 +1082,7 @@ final class BlockingNetworkConnection: @unchecked Sendable {
             let requested = min(max(1, chunkSize), Int(remaining))
             let data = try readSome(maximumLength: requested)
             try handle.write(contentsOf: data)
+            onData?(data)
             remaining -= Int64(data.count)
             received += Int64(data.count)
             onProgress?(received, fileSize)
@@ -1113,8 +1231,19 @@ private func receiveFromConnection(
     guard isValidHMTransSHA256(meta.sha256) else {
         throw HMTransError.protocolError("元数据 sha256 非法")
     }
-    guard meta.fileSize >= 0, meta.fileSize <= maxTreeTotalBytes else {
-        throw HMTransError.protocolError("元数据 fileSize 超限")
+    guard meta.fileSize >= 0 else {
+        throw HMTransError.protocolError("元数据 fileSize 非法")
+    }
+    // 目录树载荷按整树总量限制，普通单文件按产品上限限制。超限必须显式回绝并
+    // 带上真实大小与上限，不能只让发送端看到「连接已关闭」。
+    let sizeLimit = meta.payloadKind == "tree" ? maxTreeTotalBytes : hmTransMaxSingleFileBytes
+    if meta.fileSize > sizeLimit {
+        let reason = "file_too_large:limit=\(sizeLimit),size=\(meta.fileSize)"
+        try? sendJSONLine(
+            ReceiveDecision(accepted: false, reason: reason),
+            connection: connection
+        )
+        throw HMTransError.rejected("文件大小 \(formatBytes(meta.fileSize)) 超过接收上限 \(formatBytes(sizeLimit))")
     }
     guard meta.chunkSize >= 1, meta.chunkSize <= 16 * 1_024 * 1_024 else {
         throw HMTransError.protocolError("元数据 chunkSize 超限")
@@ -1169,11 +1298,15 @@ private func receiveFromConnection(
         }
     }
 
-    let accepted = shouldAccept(meta)
-    coreLog.info("RECV-DECISION \(meta.transferId, privacy: .public) accepted=\(accepted)")
-    guard accepted else {
+    let authorization = shouldAccept(meta)
+    var rejectionReason: String?
+    if case .reject(let reason) = authorization {
+        rejectionReason = sanitizedReason(reason, fallback: "user_rejected")
+    }
+    coreLog.info("RECV-DECISION \(meta.transferId, privacy: .public) accepted=\(rejectionReason == nil)")
+    if let rejectionReason {
         try sendJSONLine(
-            ReceiveDecision(accepted: false, reason: "user_rejected"),
+            ReceiveDecision(accepted: false, reason: rejectionReason),
             connection: connection
         )
         return nil
@@ -1267,7 +1400,11 @@ private func receiveFromConnection(
         .appendingPathComponent(stagingName)
         .appendingPathExtension("meta.json")
 
+    // 续传偏移不能只看 .part 文件大小：必须逐块复验已落盘前缀的内容。
+    // 验证不可靠时一律从 0 重收，宁可重复传输也不发布被污染的文件。
+    let sidecarURL = ReceiveResumeVerification.sidecarURL(partURL: tempURL)
     var resumeOffset: Int64 = 0
+    var resumeVerified = false
     if meta.resumeSupported == true,
        FileManager.default.fileExists(atPath: tempURL.path),
        FileManager.default.fileExists(atPath: metadataURL.path),
@@ -1276,13 +1413,24 @@ private func receiveFromConnection(
        savedMeta.sha256 == meta.sha256,
        savedMeta.fileSize == meta.fileSize,
        savedMeta.fileName == meta.fileName,
-       let partSize = (try? FileManager.default.attributesOfItem(atPath: tempURL.path)[.size] as? NSNumber)?.int64Value,
-       partSize >= 0,
-       partSize <= meta.fileSize {
-        resumeOffset = partSize
-    } else {
-        try? FileManager.default.removeItem(at: tempURL)
+       savedMeta.chunkSize == meta.chunkSize,
+       let plan = ReceiveResumeVerification.verify(partURL: tempURL, sidecarURL: sidecarURL, meta: meta) {
+        if plan.verifiedBlockCount > 0 {
+            do {
+                try ReceiveResumeVerification.truncate(
+                    partURL: tempURL, sidecarURL: sidecarURL, meta: meta, plan: plan
+                )
+                resumeOffset = plan.verifiedOffset
+                resumeVerified = true
+            } catch {
+                resumeOffset = 0
+            }
+        }
+    }
+    if !resumeVerified {
+        ReceiveResumeVerification.reset(partURL: tempURL, sidecarURL: sidecarURL)
         try? FileManager.default.removeItem(at: metadataURL)
+        resumeOffset = 0
     }
 
     // 保留少量安全空间，避免接收端承诺接收后因发布元数据或最终重命名失败。
@@ -1308,13 +1456,18 @@ private func receiveFromConnection(
         connection: connection
     )
 
+    let recorder = try ReceiveResumeVerification.makeRecorder(
+        sidecarURL: sidecarURL, meta: meta, startingOffset: resumeOffset
+    )
     try connection.readPayload(
         to: tempURL,
         fileSize: meta.fileSize,
-        startingOffset: resumeOffset
+        startingOffset: resumeOffset,
+        onData: { recorder.append($0) }
     ) { current, total in
         onProgress?(meta, current, total)
     }
+    recorder.finish()
 
     let receivedHash = try sha256Hex(for: tempURL)
     if receivedHash == meta.sha256 {
@@ -1340,6 +1493,7 @@ private func receiveFromConnection(
             throw error
         }
         try? FileManager.default.removeItem(at: metadataURL)
+        try? FileManager.default.removeItem(at: sidecarURL)
         let result = TransferResult(
             type: "transfer_success",
             transferId: meta.transferId,
@@ -1357,6 +1511,7 @@ private func receiveFromConnection(
 
     try? FileManager.default.removeItem(at: tempURL)
     try? FileManager.default.removeItem(at: metadataURL)
+    try? FileManager.default.removeItem(at: sidecarURL)
     try sendJSONLine(
         TransferResult(type: "transfer_failed", transferId: meta.transferId, sha256: receivedHash, reason: "hash_mismatch"),
         connection: connection

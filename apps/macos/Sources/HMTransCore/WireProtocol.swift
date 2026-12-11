@@ -206,15 +206,27 @@ public struct PairingChallenge: Codable, Sendable {
     public let proof: String
     public let securityVersion: Int
     public let reason: String?
+    /// 挑战签发与过期时刻（毫秒）。旧版本不发送这两个字段，因此保持可选以兼容旧对端；
+    /// 新版本收到过期挑战必须在派生密钥前拒绝，避免无限重放的短期挑战。
+    public let issuedAt: Int64?
+    public let expiresAt: Int64?
 
     public init(
         type: String = "pairing_challenge", accepted: Bool, requestId: String,
         responderPublicKey: String = "", proof: String = "",
-        securityVersion: Int = hmTransSecurityVersion, reason: String? = nil
+        securityVersion: Int = hmTransSecurityVersion, reason: String? = nil,
+        issuedAt: Int64? = nil, expiresAt: Int64? = nil
     ) {
         self.type = type; self.accepted = accepted; self.requestId = requestId
         self.responderPublicKey = responderPublicKey; self.proof = proof
         self.securityVersion = securityVersion; self.reason = reason
+        self.issuedAt = issuedAt; self.expiresAt = expiresAt
+    }
+
+    /// 在无法确认签发时间时按兼容旧端处理：只有两端都声明 TTL 后才强制过期。
+    public func isExpired(now: Date = Date()) -> Bool {
+        guard let expiresAt else { return false }
+        return Int64(now.timeIntervalSince1970 * 1_000) > expiresAt
     }
 }
 
@@ -411,6 +423,19 @@ public struct ReceivedFile: Sendable {
     public let url: URL
 }
 
+/// 接收方对入站文件/目录的显式决定。拒绝时必须携带稳定的原因码，
+/// 发送端才能区分「用户拒绝」「超时」「大小超限」「未信任设备」等情况。
+public enum ReceiveAuthorization: Sendable {
+    case accept
+    case reject(reason: String)
+}
+
+/// 配对审核结果。接收方默认不建立信任，只有明确 allow 才继续握手。
+public enum PairingRequestDecision: Sendable {
+    case authorize(PairingAuthorization)
+    case reject(reason: String)
+}
+
 /// 将接收连接错误绑定到线上任务 ID，避免并发接收时把错误归到另一台设备的任务。
 public struct ReceiveConnectionError: LocalizedError, CustomStringConvertible, Sendable {
     public let transferID: String
@@ -427,8 +452,8 @@ public struct ReceiveConnectionError: LocalizedError, CustomStringConvertible, S
 
 public typealias ProgressHandler = @Sendable (_ current: Int64, _ total: Int64) -> Void
 public typealias ReceiveProgressHandler = @Sendable (_ meta: FileMeta, _ current: Int64, _ total: Int64) -> Void
-public typealias ReceiveDecisionHandler = @Sendable (_ meta: FileMeta) -> Bool
-public typealias PairingRequestHandler = @Sendable (_ request: PairingRequest) -> PairingAuthorization?
+public typealias ReceiveDecisionHandler = @Sendable (_ meta: FileMeta) -> ReceiveAuthorization
+public typealias PairingRequestHandler = @Sendable (_ request: PairingRequest) -> PairingRequestDecision?
 public typealias UnpairRequestHandler = @Sendable (_ request: UnpairRequest) -> Bool
 public typealias ReceiveCompletionHandler = @Sendable (_ result: Result<ReceivedFile?, Error>) -> Void
 

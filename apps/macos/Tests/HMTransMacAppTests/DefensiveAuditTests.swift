@@ -5,6 +5,11 @@ import Testing
 
 // MARK: - Helpers synthetic data
 
+private func isRejected(_ authorization: ReceiveAuthorization) -> Bool {
+    if case .reject = authorization { return true }
+    return false
+}
+
 private func makeSyntheticFileMeta(
     fileName: String = "test.txt",
     fileSize: Int64 = 1024,
@@ -140,10 +145,10 @@ func confirmIncomingRejectsNegativeSize() async throws {
     // Need valid signature but we will test bounds before crypto; even if signature invalid, negative size should be rejected early
     // Overwrite with valid HMAC via authenticatedFileMeta using synthetic secret
     // Create a valid meta first then mutate fileSize to negative but keep signature from valid -1? Instead test that confirm returns false for negative without needing valid signature
-    #expect(confirmIncomingFile(meta) == false)
+    #expect(isRejected(confirmIncomingFile(meta)))
     // Also test oversized
     meta = makeSyntheticFileMeta(fileName: "test.txt", fileSize: 100 * 1024 * 1024 * 1024, deviceId: deviceId, fingerprint: fp)
-    #expect(confirmIncomingFile(meta) == false)
+    #expect(isRejected(confirmIncomingFile(meta)))
 }
 
 @Test("confirmIncomingFile rejects path traversal fileName")
@@ -153,11 +158,11 @@ func confirmIncomingRejectsTraversal() async throws {
     syntheticTrustedDevice(id: deviceId, fingerprint: fp)
     defer { TrustedDevicesStore.remove(deviceId) }
     let meta = makeSyntheticFileMeta(fileName: "../evil.txt", deviceId: deviceId, fingerprint: fp)
-    #expect(confirmIncomingFile(meta) == false)
+    #expect(isRejected(confirmIncomingFile(meta)))
     let meta2 = makeSyntheticFileMeta(fileName: "/etc/passwd", deviceId: deviceId, fingerprint: fp)
-    #expect(confirmIncomingFile(meta2) == false)
+    #expect(isRejected(confirmIncomingFile(meta2)))
     let meta3 = makeSyntheticFileMeta(fileName: "a/b/c.txt", deviceId: deviceId, fingerprint: fp)
-    #expect(confirmIncomingFile(meta3) == false)
+    #expect(isRejected(confirmIncomingFile(meta3)))
 }
 
 @Test("confirmIncomingFile rejects oversized fileName and authId")
@@ -168,10 +173,10 @@ func confirmIncomingRejectsOversizedStrings() async throws {
     defer { TrustedDevicesStore.remove(deviceId) }
     let longName = String(repeating: "x", count: 300)
     let meta = makeSyntheticFileMeta(fileName: longName, deviceId: deviceId, fingerprint: fp)
-    #expect(confirmIncomingFile(meta) == false)
+    #expect(isRejected(confirmIncomingFile(meta)))
     let longAuth = String(repeating: "y", count: 200)
     let meta2 = makeSyntheticFileMeta(fileName: "test.txt", authId: longAuth, deviceId: deviceId, fingerprint: fp)
-    #expect(confirmIncomingFile(meta2) == false)
+    #expect(isRejected(confirmIncomingFile(meta2)))
 }
 
 @Test("confirmIncomingFile rejects invalid sha256 length")
@@ -181,7 +186,7 @@ func confirmIncomingRejectsInvalidSHA() async throws {
     syntheticTrustedDevice(id: deviceId, fingerprint: fp)
     defer { TrustedDevicesStore.remove(deviceId) }
     let meta = makeSyntheticFileMeta(fileName: "test.txt", sha256: "short", deviceId: deviceId, fingerprint: fp)
-    #expect(confirmIncomingFile(meta) == false)
+    #expect(isRejected(confirmIncomingFile(meta)))
 }
 
 @Test("FileMetadataReplayGuard rejects long authId")
@@ -192,7 +197,7 @@ func replayGuardRejectsLongId() async throws {
     defer { TrustedDevicesStore.remove(deviceId) }
     let longAuth = String(repeating: "z", count: 300)
     let meta = makeSyntheticFileMeta(authId: longAuth, deviceId: deviceId, fingerprint: fp)
-    #expect(confirmIncomingFile(meta) == false)
+    #expect(isRejected(confirmIncomingFile(meta)))
 }
 
 // MARK: - Pairing rate limiting

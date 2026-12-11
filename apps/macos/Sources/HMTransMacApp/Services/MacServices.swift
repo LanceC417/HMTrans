@@ -82,32 +82,129 @@ private final class FileMetadataReplayGuard: @unchecked Sendable {
 
 private let fileMetadataReplayGuard = FileMetadataReplayGuard()
 
-func confirmIncomingFile(_ meta: FileMeta) -> Bool {
-    guard let authId = meta.authenticationId, !authId.isEmpty, authId.count <= 128, authId.utf8.count <= 256 else { return false }
-    guard !meta.fileName.isEmpty, meta.fileName.count <= 255, meta.fileName.utf8.count <= 1024 else { return false }
+/// 接收端对文件元数据的防御性校验。返回明确原因码，便于发送端显示准确提示；
+/// 校验失败一律按拒绝处理，调用方不会看到「无原因」。
+func confirmIncomingFile(_ meta: FileMeta) -> ReceiveAuthorization {
+    guard let authId = meta.authenticationId, !authId.isEmpty, authId.count <= 128, authId.utf8.count <= 256 else {
+        return .reject(reason: "invalid_metadata")
+    }
+    guard !meta.fileName.isEmpty, meta.fileName.count <= 255, meta.fileName.utf8.count <= 1024 else {
+        return .reject(reason: "invalid_file_name")
+    }
     let last = (meta.fileName as NSString).lastPathComponent
-    guard last == meta.fileName, !last.contains(".."), !last.contains("/") else { return false }
-    guard meta.fileSize >= 0, meta.fileSize <= 50 * 1024 * 1024 * 1024 else { return false }
-    guard meta.sha256.count == 64 else { return false }
-    guard meta.totalChunks > 0, meta.totalChunks <= 10_000_000 else { return false }
-    guard meta.chunkSize > 0, meta.chunkSize <= 8 * 1024 * 1024 else { return false }
-    guard let senderId = meta.senderDeviceId, !senderId.isEmpty, senderId.count <= 128 else { return false }
-    guard let fp = meta.senderFingerprint, !fp.isEmpty, fp.count <= 128 else { return false }
+    guard last == meta.fileName, !last.contains(".."), !last.contains("/") else {
+        return .reject(reason: "invalid_file_name")
+    }
+    // 目录树载荷的 fileSize 是树内文件总字节数，普通文件另有单文件上限；
+    // 两者与核心层保持一致，不再用旧版 50 GiB 一刀切。
+    let isTreePayload = meta.payloadKind == "tree"
+    let sizeLimit: Int64 = isTreePayload ? maxTreeTotalBytes : hmTransMaxSingleFileBytes
+    guard meta.fileSize >= 0, meta.fileSize <= sizeLimit else {
+        return .reject(reason: "file_too_large:limit=\(sizeLimit),size=\(meta.fileSize)")
+    }
+    guard meta.sha256.count == 64 else { return .reject(reason: "invalid_metadata") }
+    guard meta.chunkSize > 0, meta.chunkSize <= 16 * 1024 * 1024 else {
+        return .reject(reason: "invalid_metadata")
+    }
+    let expectedChunks = meta.fileSize == 0
+        ? 0
+        : Int((meta.fileSize + Int64(meta.chunkSize) - 1) / Int64(meta.chunkSize))
+    guard meta.totalChunks >= 0, meta.totalChunks <= 10_000_000,
+          meta.totalChunks == expectedChunks else {
+        return .reject(reason: "invalid_metadata")
+    }
+    guard let senderId = meta.senderDeviceId, !senderId.isEmpty, senderId.count <= 128 else {
+        return .reject(reason: "invalid_metadata")
+    }
+    guard let fp = meta.senderFingerprint, !fp.isEmpty, fp.count <= 128 else {
+        return .reject(reason: "invalid_metadata")
+    }
     guard TrustedDevicesStore.matches(senderId, fingerprint: fp),
           let sharedSecret = TrustedDevicesStore.sharedSecret(for: senderId)
-    else { return false }
-    return verifyFileMetaAuthentication(meta, sharedSecret: sharedSecret)
-        && fileMetadataReplayGuard.accept(meta)
+    else { return .reject(reason: "sender_not_trusted") }
+    guard verifyFileMetaAuthentication(meta, sharedSecret: sharedSecret),
+          fileMetadataReplayGuard.accept(meta) else {
+        return .reject(reason: "authentication_failed")
+    }
+    return .accept
+}
+
+enum IncomingFileDecision: Sendable, Equatable {
+    case accept
+    case reject
+    case timedOut
 }
 
 @MainActor
-func promptForIncomingFile(_ meta: FileMeta) -> Bool {
+func promptForIncomingFile(_ meta: FileMeta, timeout: TimeInterval = 600) -> IncomingFileDecision {
     let alert = NSAlert()
     alert.messageText = "接收来自 \(meta.senderName ?? meta.senderPlatform ?? "已配对设备") 的文件？"
-    alert.informativeText = "\(meta.fileName)\n大小：\(ByteCountFormatter.string(fromByteCount: meta.fileSize, countStyle: .file))"
+    alert.informativeText = "\(meta.fileName)\n大小：\(ByteCountFormatter.string(fromByteCount: meta.fileSize, countStyle: .file))\n\n等待超时或关闭窗口都会按拒绝处理。"
     alert.addButton(withTitle: "接收")
     alert.addButton(withTitle: "拒绝")
-    return alert.runModal() == .alertFirstButtonReturn
+    let response = runAlertWithTimeout(alert, timeout: timeout)
+    if response == .abort { return .timedOut }
+    return response == .alertFirstButtonReturn ? .accept : .reject
+}
+
+enum PairingConfirmationDecision: Sendable, Equatable {
+    case approve
+    case deny
+    case timedOut
+}
+
+/// 接收方必须显式确认后才能进入配对握手；关闭、拒绝或等待超时都不会建立信任。
+@MainActor
+func promptForPairingConfirmation(
+    _ request: PairingRequest,
+    timeout: TimeInterval
+) -> PairingConfirmationDecision {
+    let name = request.requesterName.trimmingCharacters(in: .whitespacesAndNewlines)
+    let platform = request.requesterPlatform.trimmingCharacters(in: .whitespacesAndNewlines)
+    let fingerprint = request.requesterFingerprint
+    let shortFingerprint = fingerprint.count > 12 ? String(fingerprint.prefix(12)) : fingerprint
+    let alert = NSAlert()
+    alert.messageText = "允许 \(name.isEmpty ? "未知设备" : name) 与此 Mac 配对？"
+    alert.informativeText = [
+        "设备：\(name.isEmpty ? "未知设备" : name)",
+        "平台：\(platform.isEmpty ? "未知" : platform)",
+        "指纹：\(shortFingerprint)…",
+        "",
+        "只有在您主动在对方设备上发起配对时才允许；拒绝或超时不会保存任何信任关系。"
+    ].joined(separator: "\n")
+    alert.addButton(withTitle: "允许配对")
+    alert.addButton(withTitle: "拒绝")
+    let response = runAlertWithTimeout(alert, timeout: timeout)
+    if response == .abort { return .timedOut }
+    return response == .alertFirstButtonReturn ? .approve : .deny
+}
+
+/// 弹窗本身也带超时：配对码窗口到期后自动关闭，不能让一个已失效的批准请求一直挂着。
+private final class ModalAnswerState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var answered = false
+    func markAnswered() { lock.withLock { answered = true } }
+    var isAnswered: Bool { lock.withLock { answered } }
+}
+
+@MainActor
+private func runAlertWithTimeout(
+    _ alert: NSAlert,
+    timeout: TimeInterval
+) -> NSApplication.ModalResponse {
+    guard timeout > 0 else { return .abort }
+    let state = ModalAnswerState()
+    let timer = Timer(timeInterval: timeout, repeats: false) { _ in
+        guard !state.isAnswered else { return }
+        Task { @MainActor in
+            NSApp.abortModal()
+        }
+    }
+    RunLoop.main.add(timer, forMode: .modalPanel)
+    let response = alert.runModal()
+    state.markAnswered()
+    timer.invalidate()
+    return response
 }
 
 @MainActor

@@ -1,5 +1,10 @@
 {
   "color": [
+    { "name": "modal_backplate", "value": "#FFFFFFFF" },
+    { "name": "modal_glass_tint", "value": "#66FFFFFF" },
+    { "name": "cast_modal_option_surface", "value": "#E6E8EEF5" },
+    { "name": "diagnostic_modal_card_surface", "value": "#F2E8EEF5" },
+    { "name": "diagnostic_modal_accent_surface", "value": "#F2EEF6FD" },
     { "name": "popup_content_surface", "value": "#E8EEF5" },
     { "name": "popup_accent_content_surface", "value": "#EEF6FD" },
     { "name": "popup_content_border", "value": "#00FFFFFF" },

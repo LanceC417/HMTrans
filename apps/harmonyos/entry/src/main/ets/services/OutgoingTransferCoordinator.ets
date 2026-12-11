@@ -1,3 +1,4 @@
+import { humanizeReceiveRejection, isTransferSizeFailure } from './ReceiveLimits'
 import { common } from '@kit.AbilityKit'
 import { fileNameFromUri, fileTypeLabel } from '../common/Formatters'
 import {
@@ -251,12 +252,13 @@ export class OutgoingTransferCoordinator {
           const paused = detail.indexOf('receiver_paused') >= 0
           const permanent = !paused && (detail.indexOf('接收方拒绝') >= 0 || detail.indexOf('hash_mismatch') >= 0 ||
             detail.indexOf('接收方报告失败') >= 0 || detail.indexOf('insufficient_space') >= 0 ||
-            detail.indexOf('13900002') >= 0 || detail.indexOf('SRC-MISSING-001') >= 0)
+            detail.indexOf('13900002') >= 0 || detail.indexOf('SRC-MISSING-001') >= 0 || isTransferSizeFailure(detail))
           if (permanent) {
             // 保留私有源文件供用户主动重试，暂存维护服务会在七天后清理。
             preserve = true
             logFlow('OUT-PERMANENT-FAIL', `transferId=${transferId}|error=${detail}`)
-            callbacks.onPermanentFailure(transferId, detail)
+            callbacks.onPermanentFailure(transferId, isTransferSizeFailure(detail) ?
+              humanizeReceiveRejection(detail) : detail)
           } else {
             preserve = true
             logFlow('OUT-WAITING', `transferId=${transferId}|error=${detail}`)

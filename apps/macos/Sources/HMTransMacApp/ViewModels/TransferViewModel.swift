@@ -1278,22 +1278,23 @@ final class TransferViewModel {
                 port: localTCPPort,
                 outputDirectory: receiveDirectory,
                 onPairingRequest: { [self] request in
-                    evaluateOnMain(timeout: 5, fallback: nil as PairingAuthorization?) {
-                        // Rate limit pairing attempts per requester to prevent 6-digit brute force.
+                    // 用户必须在这台 Mac 上显式批准；拒绝、关闭窗口或等待超时都不建立信任。
+                    return evaluateOnMain(
+                        timeout: 180,
+                        fallback: PairingRequestDecision.reject(reason: "pairing_timeout")
+                    ) {
+                        // 重连失败的封禁与无效请求计数都必须有界，避免异常客户端撑大内存。
+                        let now = Date()
+                        self.prunePairingThrottle(now: now)
                         let requesterID = request.requesterDeviceId
-                        if let blocked = self.pairingBlockedUntil[requesterID], Date() < blocked {
-                            return nil
+                        if let blocked = self.pairingBlockedUntil[requesterID], now < blocked {
+                            return .reject(reason: "rate_limited")
                         }
-                        // Clean expired window
                         if let entry = self.pairingAttempts[requesterID],
-                           Date().timeIntervalSince(entry.firstAt) > Self.pairingAttemptWindow {
+                           entry.count >= Self.pairingMaxAttempts {
+                            self.pairingBlockedUntil[requesterID] = now.addingTimeInterval(Self.pairingBlockDuration)
                             self.pairingAttempts.removeValue(forKey: requesterID)
-                            self.pairingBlockedUntil.removeValue(forKey: requesterID)
-                        }
-                        if let entry = self.pairingAttempts[requesterID], entry.count >= Self.pairingMaxAttempts {
-                            self.pairingBlockedUntil[requesterID] = Date().addingTimeInterval(Self.pairingBlockDuration)
-                            self.pairingAttempts.removeValue(forKey: requesterID)
-                            return nil
+                            return .reject(reason: "rate_limited")
                         }
                         guard self.pairingSeconds > 0,
                               request.targetDeviceId == self.deviceId,
@@ -1304,21 +1305,31 @@ final class TransferViewModel {
                               request.requesterName.count <= 256,
                               request.requesterIP.count <= 64
                         else {
-                            // Count invalid requests toward rate limit
-                            var e = self.pairingAttempts[requesterID] ?? (0, Date())
-                            e.count += 1
-                            self.pairingAttempts[requesterID] = e
-                            return nil
+                            var invalid = self.pairingAttempts[requesterID] ?? (count: 0, firstAt: now)
+                            invalid.count += 1
+                            self.pairingAttempts[requesterID] = invalid
+                            let reason = self.pairingSeconds > 0 ? "invalid_pairing_request" : "pairing_window_closed"
+                            return .reject(reason: reason)
                         }
                         let code = self.pairingCode
-                        // Count this pairing attempt before issuing challenge.
-                        var attempt = self.pairingAttempts[requesterID] ?? (0, Date())
+                        // Count this pairing attempt before asking the user.
+                        var attempt = self.pairingAttempts[requesterID] ?? (count: 0, firstAt: now)
                         attempt.count += 1
                         self.pairingAttempts[requesterID] = attempt
                         if attempt.count >= Self.pairingMaxAttempts {
-                            self.pairingBlockedUntil[requesterID] = Date().addingTimeInterval(Self.pairingBlockDuration)
+                            self.pairingBlockedUntil[requesterID] = now.addingTimeInterval(Self.pairingBlockDuration)
                             self.pairingAttempts.removeValue(forKey: requesterID)
-                            return nil
+                            return .reject(reason: "rate_limited")
+                        }
+                        // 弹窗最多等到当前配对码窗口结束，窗口已过期则立即按拒绝处理。
+                        let confirmationTimeout = TimeInterval(min(max(self.pairingSeconds, 1), 180))
+                        switch promptForPairingConfirmation(request, timeout: confirmationTimeout) {
+                        case .deny:
+                            return .reject(reason: "user_rejected")
+                        case .timedOut:
+                            return .reject(reason: "pairing_timeout")
+                        case .approve:
+                            break
                         }
                         let device = DeviceInfo(
                             deviceName: request.requesterName,
@@ -1329,7 +1340,7 @@ final class TransferViewModel {
                             systemVersion: request.requesterSystemVersion,
                             identityFingerprint: request.requesterFingerprint
                         )
-                        return PairingAuthorization(code: code) { [weak self] sharedSecret in
+                        let authorization = PairingAuthorization(code: code) { [weak self] sharedSecret in
                             TrustedDevicesStore.insert(
                                 request.requesterDeviceId,
                                 fingerprint: request.requesterFingerprint,
@@ -1348,6 +1359,7 @@ final class TransferViewModel {
                                 self.status = "已与 \(device.deviceName) 完成安全配对，正在确认连接"
                             }
                         }
+                        return .authorize(authorization)
                     }
                 },
                 onUnpairRequest: { request in
@@ -1384,15 +1396,28 @@ final class TransferViewModel {
                 },
                 shouldAccept: { meta in
                     if meta.senderDeviceId == self.deviceId {
-                        return false
+                        return .reject(reason: "self_device")
+                    }
+                    if case .reject(let reason) = confirmIncomingFile(meta) {
+                        return .reject(reason: reason)
                     }
                     let autoReceive = evaluateOnMain(timeout: 5, fallback: false) {
                         self.autoReceiveTrustedDevices
                     }
-                    guard confirmIncomingFile(meta) else { return false }
-                    if autoReceive { return true }
-                    return evaluateOnMain(timeout: 600, fallback: false) {
+                    if autoReceive { return .accept }
+                    let decision = evaluateOnMain(
+                        timeout: 600,
+                        fallback: IncomingFileDecision.timedOut
+                    ) {
                         promptForIncomingFile(meta)
+                    }
+                    switch decision {
+                    case .accept:
+                        return .accept
+                    case .reject:
+                        return .reject(reason: "user_rejected")
+                    case .timedOut:
+                        return .reject(reason: "user_decision_timeout")
                     }
                 },
                 onProgress: { [weak self] meta, current, total in
@@ -1435,6 +1460,32 @@ final class TransferViewModel {
             recordDiagnostic(code: "TRN-RECV-001", module: "receiver", message: "\(error)")
             status = "接收服务启动失败：\(error)"
             return false
+        }
+    }
+
+    /// 配对限次表必须有界：过期项及时清理，条目过多时淘汰最久未活动的记录。
+    private func prunePairingThrottle(now: Date) {
+        pairingAttempts = pairingAttempts.filter {
+            now.timeIntervalSince($0.value.firstAt) <= Self.pairingAttemptWindow
+        }
+        pairingBlockedUntil = pairingBlockedUntil.filter { $0.value > now }
+        if pairingAttempts.count > 256 {
+            let overflow = pairingAttempts
+                .sorted { $0.value.firstAt < $1.value.firstAt }
+                .prefix(pairingAttempts.count - 256)
+                .map(\.key)
+            for key in overflow {
+                pairingAttempts.removeValue(forKey: key)
+            }
+        }
+        if pairingBlockedUntil.count > 256 {
+            let overflow = pairingBlockedUntil
+                .sorted { $0.value < $1.value }
+                .prefix(pairingBlockedUntil.count - 256)
+                .map(\.key)
+            for key in overflow {
+                pairingBlockedUntil.removeValue(forKey: key)
+            }
         }
     }
 

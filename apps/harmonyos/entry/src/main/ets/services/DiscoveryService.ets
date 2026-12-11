@@ -167,6 +167,11 @@ export class DiscoveryService {
     }
   }
 
+  /** 回到前台或解除配对时，立即发一次普通发现，不等待周期定时器。 */
+  announce(): Promise<void> {
+    return this.probe('255.255.255.255')
+  }
+
   /**
    * 向一个已知地址发一次定向发现报文。
    * 设备换了 Wi-Fi 后地址会变，靠它主动把已配对设备找回来，

@@ -37,6 +37,22 @@ import {
 } from '../common/Protocol'
 import { fileNameFromUri } from '../common/Formatters'
 import { fileSize, sha256FileAsync } from './FileHashService'
+import {
+  humanizeReceiveRejection,
+  MAX_RECEIVE_SINGLE_FILE_BYTES,
+  receiveSizeViolation,
+  receiveSizeViolationMessage,
+  singleFileSendSizeViolationMessage,
+  treeTotalSizeViolation,
+  treeTotalSizeViolationMessage,
+} from './ReceiveLimits'
+import {
+  ReceiveBlockHashRecorder,
+  receiveSidecarHeaderLine,
+  receiveSidecarPath,
+  truncateReceiveResumeFiles,
+  verifyReceiveResumePrefix,
+} from './ReceiveResumeVerifier'
 import { TreeByteQueue } from './TreeByteQueue'
 import { errorText } from '../common/ErrorText'
 import { basenameForLog, logError, logFlow, logWarn } from '../common/TransferLog'
@@ -96,6 +112,13 @@ const LINK_WATCH_FRESHNESS_MS: number = 15000
 // 仍能在数百毫秒内快速失败，而不是干等到校验超时。
 const CLOSE_GRACE_MS: number = 300
 const CONTROL_RESPONSE_TIMEOUT_MS: number = 30 * 1000
+// 接收方对文件/目录树仍需用户点“接收”，Mac 弹窗最长 600 秒。只有 receive_decision
+// 使用这个更长的等待，避免把其他控制帧（清单确认、解绑、配对）也一并拖到 10 分钟。
+const RECEIVE_DECISION_TIMEOUT_MS: number = 610 * 1000
+// 接收方配对改为显式确认：Mac 在用户点“允许配对”前不会发 challenge，最长约 180 秒。
+// 请求方等待 challenge 与随后的响应各自放宽到 190 秒；等待期间可通过 isCancelled 取消。
+const PAIRING_CHALLENGE_TIMEOUT_MS: number = 190 * 1000
+const PAIRING_RESPONSE_TIMEOUT_MS: number = 190 * 1000
 const VERIFY_RESULT_TIMEOUT_MS: number = 10 * 60 * 1000
 const TRANSFER_ACK_TIMEOUT_MS: number = 500
 const RECEIVE_IDLE_TIMEOUT_MS: number = 60 * 1000
@@ -186,6 +209,14 @@ export interface SendFileOptions {
 export interface PairingRequestOutcome {
   response: PairingResponse
   sharedSecret?: string
+}
+
+/** 配对等待期间的状态上报与取消入口；只有显式确认模型下才需要。 */
+export interface PairingRequestOptions {
+  /** challenge = 已发请求，等待对端用户确认；response = 已发送确认，等待最终结果。 */
+  onWaiting?: (stage: 'challenge' | 'response') => void
+  /** 返回 true 时立即中止等待并关闭连接，调用方据此展示“已取消”。 */
+  isCancelled?: () => boolean
 }
 
 interface MessageEnvelope {
@@ -285,12 +316,14 @@ export function isValidFileMetaForReceive(meta: FileMeta): boolean {
   if (meta.type !== 'file_meta' || meta.app !== APP_NAME || meta.version !== PROTOCOL_VERSION) return false
   if (meta.transferId.length === 0 || meta.transferId.length > 256) return false
   if (meta.fileName.length === 0 || meta.fileName.length > 1024) return false
-  if (!Number.isSafeInteger(meta.fileSize) || meta.fileSize < 0 || meta.fileSize > 512 * 1024 * 1024 * 1024) return false
+  if (!Number.isSafeInteger(meta.fileSize) || meta.fileSize < 0) return false
   if (!Number.isSafeInteger(meta.chunkSize) || meta.chunkSize <= 0 || meta.chunkSize > 4 * 1024 * 1024) return false
   if (!Number.isSafeInteger(meta.totalChunks) || meta.totalChunks < 0 || meta.totalChunks > 1000000) return false
   if (meta.sha256.length !== 64 || !/^[0-9a-fA-F]{64}$/.test(meta.sha256)) return false
   if (meta.payloadKind !== undefined && ['file', 'zip', 'tree'].indexOf(meta.payloadKind) < 0) return false
   if (meta.sourceKind !== undefined && ['file', 'folder'].indexOf(meta.sourceKind) < 0) return false
+  // 单文件 50 GiB、目录树 512 GiB 的产品上限在结构校验之后单独判定，保证拒绝原因带实际大小。
+  if (receiveSizeViolation(meta).length > 0) return false
   if (meta.manifestSize !== undefined && (!Number.isSafeInteger(meta.manifestSize) || meta.manifestSize < 0 || meta.manifestSize > 32 * 1024 * 1024)) return false
   if (meta.entryCount !== undefined && (!Number.isSafeInteger(meta.entryCount) || meta.entryCount < 0 || meta.entryCount > 100000)) return false
   if (/[\x00-\x1F\x7F]/.test(meta.transferId) || /[\x00-\x1F\x7F]/.test(meta.fileName)) return false
@@ -389,8 +422,32 @@ export class TcpTransferService {
     return this.outgoingSessions.size === 0 && this.incomingConnections.size === 0
   }
 
+  /**
+   * 等待配对控制行：普通情况直接用 withTimeout；提供 isCancelled 时每 250ms 轮询一次，
+   * 用户关闭配对弹层即可中止，不必干等 190 秒。超时/取消都会走 finally 关闭连接。
+   */
+  private async awaitPairingLine(inbox: ControlLineInbox, timeoutMs: number, timeoutReason: string,
+    isCancelled?: () => boolean): Promise<string> {
+    if (!isCancelled) {
+      return withTimeout(inbox.nextLine(), timeoutMs, timeoutReason)
+    }
+    const lineTask: Promise<string> = inbox.nextLine()
+    lineTask.catch(() => {})
+    const deadline = Date.now() + timeoutMs
+    while (true) {
+      if (isCancelled()) throw new Error('pairing_cancelled')
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) throw new Error(timeoutReason)
+      const pause: Promise<undefined> = new Promise<undefined>((resolve: (value: undefined) => void) => {
+        setTimeout(() => resolve(undefined), Math.min(remaining, 250))
+      })
+      const winner: string | undefined = await Promise.race<string | undefined>([lineTask, pause])
+      if (typeof winner === 'string') return winner
+    }
+  }
+
   async requestPairing(host: string, port: number,
-    session: PairingInitiatorSession): Promise<PairingRequestOutcome> {
+    session: PairingInitiatorSession, options?: PairingRequestOptions): Promise<PairingRequestOutcome> {
     const client = socket.constructTCPSocketInstance()
     const inbox = new ControlLineInbox()
     client.on('message', (info: socket.SocketMessageInfo) => inbox.append(info.message))
@@ -401,14 +458,16 @@ export class TcpTransferService {
     try {
       await client.connect({ address: { address: host, port }, timeout: 10000 })
       await client.send({ data: encodeJsonLine(session.request) })
-      const challengeLine = await withTimeout(inbox.nextLine(), CONTROL_RESPONSE_TIMEOUT_MS,
-        'pairing_challenge_timeout')
+      options?.onWaiting?.('challenge')
+      const challengeLine = await this.awaitPairingLine(inbox, PAIRING_CHALLENGE_TIMEOUT_MS,
+        'pairing_challenge_timeout', options?.isCancelled)
       const challenge = parseJsonLine<PairingChallenge>(challengeLine)
       if (challenge.type !== 'pairing_challenge') throw new Error('invalid_pairing_challenge')
       const answer = session.answer(challenge)
       await client.send({ data: encodeJsonLine(answer.confirmation) })
-      const responseLine = await withTimeout(inbox.nextLine(), CONTROL_RESPONSE_TIMEOUT_MS,
-        'pairing_response_timeout')
+      options?.onWaiting?.('response')
+      const responseLine = await this.awaitPairingLine(inbox, PAIRING_RESPONSE_TIMEOUT_MS,
+        'pairing_response_timeout', options?.isCancelled)
       const response = parseJsonLine<PairingResponse>(responseLine)
       if (response.type !== 'pairing_response') throw new Error('invalid_pairing_response')
       return {
@@ -514,13 +573,16 @@ export class TcpTransferService {
       await client.send({ data: encodeJsonLine(meta) })
       logFlow('TREE-META-SENT', `transferId=${transferId}|elapsed=${Date.now() - treeSendStartedAt}`)
 
-      const decisionLine = await withTimeout(inbox.nextLine(), CONTROL_RESPONSE_TIMEOUT_MS,
+      callbacks.onStatus('等待接收方确认接收（需在 Mac 上点击接收）')
+      const decisionLine = await withTimeout(inbox.nextLine(), RECEIVE_DECISION_TIMEOUT_MS,
         'receive_decision_timeout')
       const decision = parseJsonLine<ReceiveDecision>(decisionLine)
       logFlow('TREE-DECISION', `transferId=${transferId}|accepted=${decision.accepted}|reason=${decision.reason ?? ''}|elapsed=${Date.now() - treeSendStartedAt}`)
       if (decision.type !== 'receive_decision') throw new Error('invalid_receive_decision')
       if (!decision.accepted) {
-        throw new Error(`接收方拒绝：${decision.reason ?? '无原因'}`)
+        const reason = humanizeReceiveRejection(decision.reason ?? '')
+        callbacks.onStatus(`接收方拒绝：${reason}`)
+        throw new Error(`接收方拒绝：${reason}`)
       }
 
       // 清单始终完整重发：它很小，且接收端靠它的哈希判断能否复用已落盘条目。
@@ -535,7 +597,7 @@ export class TcpTransferService {
         throw new Error('目录树清单确认无效')
       }
       if (!ack.accepted) {
-        throw new Error(`接收方拒绝目录树：${ack.reason ?? '无原因'}`)
+        throw new Error(`接收方拒绝目录树：${humanizeReceiveRejection(ack.reason ?? '')}`)
       }
       const resumeIndex = ack.resumeIndex
       logFlow('TREE-RESUME-INDEX', `transferId=${transferId}|resumeIndex=${resumeIndex}|entries=${tree.entries.length}`)
@@ -691,7 +753,7 @@ export class TcpTransferService {
         throw new Error(`接收方回执任务不匹配：${result.transferId}`)
       }
       if (result.type !== 'transfer_success') {
-        throw new Error(`接收方报告失败：${result.reason ?? 'unknown'}`)
+        throw new Error(`接收方报告失败：${humanizeReceiveRejection(result.reason ?? '')}`)
       }
       // 成功回执已经到达，先让界面收敛为完成；ACK 与关连接只影响连接清理，
       // 不能再影响任务状态，否则 Mac 已完成而手机仍显示传输中/等待重连。
@@ -730,10 +792,17 @@ export class TcpTransferService {
     const senderFingerprint = options.senderFingerprint
     const fileSendStartedAt = Date.now()
     logFlow('FILE-SEND-BEGIN', `transferId=${transferId ?? ''}|host=${host}:${port}|name=${basenameForLog(displayName ?? fileNameFromUri(uri))}`)
-    callbacks.onTransferActivity?.(true)
     const payloadName = displayName ?? fileNameFromUri(uri)
     callbacks.onStatus(`计算校验值：${payloadName}`)
     const size = fileSize(uri)
+    // 与 Mac/接收端一致：普通文件超过 50 GiB 时提前给出准确提示，不再先做整文件哈希。
+    const sendLimitViolation = singleFileSendSizeViolationMessage(size)
+    if (sendLimitViolation.length > 0) {
+      callbacks.onStatus(`发送失败：${sendLimitViolation}`)
+      const reason = !Number.isSafeInteger(size) || size < 0 ? 'file_size_invalid' :
+        `file_too_large:limit=${MAX_RECEIVE_SINGLE_FILE_BYTES},size=${size}`
+      throw new Error(reason)
+    }
     const sha256 = await sha256FileAsync(uri)
     const unsignedMeta = createFileMeta(payloadName, size, sha256, senderDeviceId, senderName, 'HarmonyOS', transferId,
       sourceKind, originalSourceName, sourceSize, sourceFileCount, senderFingerprint)
@@ -770,6 +839,7 @@ export class TcpTransferService {
       client.close().catch(() => {})
     })
 
+    callbacks.onTransferActivity?.(true)
     try {
       await control.checkpoint()
       await client.connect({
@@ -789,15 +859,17 @@ export class TcpTransferService {
       await client.send({ data: encodeJsonLine(meta) })
       logFlow('FILE-META-SENT', `transferId=${transferId ?? ''}|elapsed=${Date.now() - fileSendStartedAt}`)
 
-      const decisionLine = await withTimeout(inbox.nextLine(), CONTROL_RESPONSE_TIMEOUT_MS,
+      callbacks.onStatus('等待接收方确认接收（需在 Mac 上点击接收）')
+      const decisionLine = await withTimeout(inbox.nextLine(), RECEIVE_DECISION_TIMEOUT_MS,
         'receive_decision_timeout')
       const decision = parseJsonLine<ReceiveDecision>(decisionLine)
       logFlow('FILE-DECISION', `transferId=${transferId ?? ''}|accepted=${decision.accepted}|reason=${decision.reason ?? ''}|resumeOffset=${decision.resumeOffset ?? 0}|elapsed=${Date.now() - fileSendStartedAt}`)
       if (decision.type !== 'receive_decision') throw new Error('invalid_receive_decision')
 
       if (!decision.accepted) {
-        callbacks.onStatus(`接收方拒绝：${decision.reason ?? '无原因'}`)
-        throw new Error(`接收方拒绝：${decision.reason ?? '无原因'}`)
+        const reason = humanizeReceiveRejection(decision.reason ?? '')
+        callbacks.onStatus(`接收方拒绝：${reason}`)
+        throw new Error(`接收方拒绝：${reason}`)
       }
 
       const resumeOffset = decision.resumeOffset ?? 0
@@ -843,7 +915,7 @@ export class TcpTransferService {
         throw new Error(`接收方回执任务不匹配：${result.transferId}`)
       }
       if (result.type !== 'transfer_success') {
-        throw new Error(`接收方报告失败：${result.reason ?? 'unknown'}`)
+        throw new Error(`接收方报告失败：${humanizeReceiveRejection(result.reason ?? '')}`)
       }
       callbacks.onVerified?.()
       logFlow('FILE-VERIFIED', `transferId=${transferId ?? ''}|elapsed=${Date.now() - fileSendStartedAt}`)
@@ -975,6 +1047,8 @@ export class TcpTransferService {
       let targetPartPath = ''
       let targetMetaPath = ''
       let targetFile: fs.File | undefined
+      let targetPartSidecarPath = ''
+      let receiveRecorder: ReceiveBlockHashRecorder | undefined
       let received = 0
       let lastProgressAt = 0
       let activityStarted = false
@@ -996,6 +1070,11 @@ export class TcpTransferService {
         if (idleTimer !== undefined) {
           clearTimeout(idleTimer)
           idleTimer = undefined
+        }
+        if (receiveRecorder) {
+          // 中断时保留已完成的整块哈希记录，半块尾部由最终整文件 SHA-256 兜底。
+          try { receiveRecorder.finish() } catch (_) {}
+          receiveRecorder = undefined
         }
         if (targetFile) {
           try { fs.closeSync(targetFile) } catch (_) {}
@@ -1041,6 +1120,10 @@ export class TcpTransferService {
         const finalMeta = meta
         fs.closeSync(targetFile)
         targetFile = undefined
+        if (receiveRecorder) {
+          try { receiveRecorder.finish() } catch (_) {}
+          receiveRecorder = undefined
+        }
         const sha256 = await sha256FileAsync(targetPartPath)
         if (sha256 === finalMeta.sha256) {
           const publishedPath = await this.publishReceivedPayload(
@@ -1052,6 +1135,7 @@ export class TcpTransferService {
           )
           try {
             fs.unlinkSync(targetMetaPath)
+            if (targetPartSidecarPath.length > 0) fs.unlinkSync(targetPartSidecarPath)
           } catch (_) {
           }
           if (finalMeta.sourceKind === 'folder' || fs.statSync(publishedPath).size === finalMeta.fileSize) {
@@ -1072,6 +1156,10 @@ export class TcpTransferService {
           }
           try {
             fs.unlinkSync(targetMetaPath)
+          } catch (_) {
+          }
+          try {
+            fs.unlinkSync(targetPartSidecarPath.length > 0 ? targetPartSidecarPath : receiveSidecarPath(targetPartPath))
           } catch (_) {
           }
           await connection.send({
@@ -1247,7 +1335,7 @@ export class TcpTransferService {
             meta = parseJsonLine<FileMeta>(lines[0])
             if (meta.type !== 'file_meta' || meta.app !== APP_NAME || meta.version !== PROTOCOL_VERSION ||
               meta.transferId.length === 0 || meta.transferId.length > 256 || meta.fileName.length === 0 || meta.fileName.length > 1024 ||
-              !Number.isSafeInteger(meta.fileSize) || meta.fileSize < 0 || meta.fileSize > 512 * 1024 * 1024 * 1024 ||
+              !Number.isSafeInteger(meta.fileSize) || meta.fileSize < 0 ||
               !Number.isSafeInteger(meta.chunkSize) || meta.chunkSize <= 0 || meta.chunkSize > 4 * 1024 * 1024 ||
               !Number.isSafeInteger(meta.totalChunks) || meta.totalChunks < 0 || meta.totalChunks > 1000000 || meta.sha256.length !== 64 || !/^[0-9a-fA-F]{64}$/.test(meta.sha256)) {
               await connection.send({ data: encodeJsonLine(createReceiveDecision(false, 'invalid_meta')) })
@@ -1289,6 +1377,17 @@ export class TcpTransferService {
               this.cancelledIncomingTransferIDs.has(meta.transferId)) {
               const reason = this.pausedIncomingTransferIDs.has(meta.transferId) ? 'receiver_paused' : 'receiver_cancelled'
               await connection.send({ data: encodeJsonLine(createReceiveDecision(false, reason)) })
+              await finishConnection()
+              return
+            }
+            // 50 GiB / 512 GiB 产品上限必须在用户确认前判定，并把实际大小与上限回给发送端。
+            const sizeViolation = receiveSizeViolation(meta)
+            if (sizeViolation.length > 0) {
+              const violationMessage = meta.payloadKind === 'tree'
+                ? treeTotalSizeViolationMessage(meta.fileSize) : receiveSizeViolationMessage(meta)
+              await connection.send({ data: encodeJsonLine(createReceiveDecision(false, sizeViolation)) })
+              callbacks.onStatus(`接收失败：${violationMessage}`)
+              callbacks.onFailed?.(meta, sizeViolation)
               await finishConnection()
               return
             }
@@ -1359,17 +1458,16 @@ export class TcpTransferService {
             targetPath = `${receiveDir}/${safeName}`
             targetPartPath = `${stagingDir}/${safeReceiveFileName(meta.transferId)}.part`
             targetMetaPath = `${stagingDir}/${safeReceiveFileName(meta.transferId)}.meta.json`
+            targetPartSidecarPath = receiveSidecarPath(targetPartPath)
             let resumeOffset = 0
             if (meta.resumeSupported === true) {
-              try {
-                const savedMeta = JSON.parse(fs.readTextSync(targetMetaPath)) as FileMeta
-                const partSize = fs.statSync(targetPartPath).size
-                if (savedMeta.sha256 === meta.sha256 && savedMeta.fileSize === meta.fileSize &&
-                  savedMeta.fileName === meta.fileName && partSize >= 0 && partSize <= meta.fileSize) {
-                  resumeOffset = partSize
-                }
-              } catch (_) {
-                resumeOffset = 0
+              // 续传点不能只看 .part 大小：必须用本地 sidecar 的块哈希逐块复验已落盘前缀，
+              // 只恢复到连续验证通过的块边界；sidecar 缺失/损坏/不匹配一律从 0 重收。
+              const plan = await verifyReceiveResumePrefix(targetPartPath, targetPartSidecarPath, meta.fileName,
+                meta.fileSize, meta.sha256, meta.chunkSize)
+              if (plan.sidecarValid && plan.verifiedBlockCount > 0 && plan.verifiedOffset > 0) {
+                truncateReceiveResumeFiles(targetPartPath, targetPartSidecarPath, plan)
+                resumeOffset = plan.verifiedOffset
               }
             }
             if (resumeOffset === 0) {
@@ -1379,6 +1477,10 @@ export class TcpTransferService {
               }
               try {
                 fs.unlinkSync(targetMetaPath)
+              } catch (_) {
+              }
+              try {
+                fs.unlinkSync(targetPartSidecarPath)
               } catch (_) {
               }
             }
@@ -1401,6 +1503,17 @@ export class TcpTransferService {
             if (resumeOffset > 0) {
               fs.lseek(targetFile.fd, resumeOffset, fs.WhenceType.SEEK_SET)
             }
+            try {
+              const recorder = new ReceiveBlockHashRecorder(targetPartSidecarPath,
+                receiveSidecarHeaderLine(meta.fileName, meta.fileSize, meta.sha256, meta.chunkSize),
+                meta.chunkSize, resumeOffset)
+              recorder.start()
+              receiveRecorder = recorder
+            } catch (err) {
+              // sidecar 不可写时仍可接收，但本轮不提供块级续传；最终整文件哈希仍会校验。
+              logWarn('IN-RESUME-SIDECAR', `transferId=${meta.transferId}|error=${errorText(err)}`)
+              receiveRecorder = undefined
+            }
             received = resumeOffset
             this.incomingConnections.set(meta.transferId, connection)
             callbacks.onTransferActivity?.(true)
@@ -1421,6 +1534,16 @@ export class TcpTransferService {
             const bytesWritten = fs.writeSync(targetFile.fd, piece)
             if (bytesWritten <= 0) throw new Error(`分片写入停滞：offset=${received}`)
             piece = piece.slice(bytesWritten)
+          }
+          if (receiveRecorder) {
+            try {
+              receiveRecorder.append(info.message)
+            } catch (err) {
+              // sidecar 写入失败不能中断正在进行的接收：放弃块级续传记录，最终整文件哈希仍会校验。
+              logWarn('IN-RESUME-SIDECAR', `transferId=${meta.transferId}|error=${errorText(err)}`)
+              try { receiveRecorder.close() } catch (_) {}
+              receiveRecorder = undefined
+            }
           }
           received += info.message.byteLength
           reportReceiveProgress()
@@ -1532,7 +1655,20 @@ export class TcpTransferService {
     if (manifest.transferId !== meta.transferId) {
       throw new Error('目录树清单任务不匹配')
     }
-    validateTreeManifest(manifest)
+    try {
+      validateTreeManifest(manifest)
+    } catch (err) {
+      // 清单总大小超限要回显实际值与上限，而不是只给通用协议错误。
+      let manifestTotal = 0
+      for (let index = 0; index < manifest.entries.length; index += 1) {
+        if (!isDirectoryEntry(manifest.entries[index])) manifestTotal += manifest.entries[index].size
+      }
+      const manifestViolation = treeTotalSizeViolation(manifestTotal)
+      if (manifestViolation.length > 0) {
+        throw new Error(treeTotalSizeViolationMessage(manifestTotal))
+      }
+      throw err as Error
+    }
 
     let declaredTotal = 0
     for (let index = 0; index < manifest.entries.length; index += 1) {
@@ -1545,11 +1681,15 @@ export class TcpTransferService {
       throw new Error('目录树条目数与元数据不一致')
     }
 
-    // 校验可续传前缀是否真的完整：任一条目缺失或大小不符就从该处重新开始。
+    // 断点续传必须重新校验已落盘条目的真实内容，不能只看大小；
+    // 任一已声明条目缺失或哈希不符就整树从 0 重收，绝不发布未经验证的目录。
     let verifiedIndex = 0
     const savedIndex = this.loadTreeProgress(progressPath, meta.sha256)
     if (savedIndex > 0) {
-      verifiedIndex = this.verifyTreePrefixBySize(manifest, treeRoot, Math.min(savedIndex, manifest.entries.length))
+      verifiedIndex = await this.verifyTreePrefix(manifest, treeRoot, Math.min(savedIndex, manifest.entries.length))
+    }
+    if (verifiedIndex !== savedIndex) {
+      verifiedIndex = 0
     }
     if (verifiedIndex === 0) {
       this.removeRecursively(treeRoot)
@@ -1569,8 +1709,10 @@ export class TcpTransferService {
       throw new Error('目录树接收空间不足')
     }
 
-    try { fs.writeSync(fs.openSync(manifestPath, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.READ_WRITE).fd,
-      manifestText) } catch (_) {}
+    try {
+      const manifestFile = fs.openSync(manifestPath, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.READ_WRITE)
+      try { fs.writeSync(manifestFile.fd, manifestText) } finally { fs.closeSync(manifestFile) }
+    } catch (_) {}
     await connection.send({ data: encodeJsonLine(encodeTreeManifestAck(meta.transferId, true, undefined, verifiedIndex)) })
 
     let completed = verifiedIndex
@@ -1578,7 +1720,16 @@ export class TcpTransferService {
     for (let index = 0; index < verifiedIndex; index += 1) {
       if (!isDirectoryEntry(manifest.entries[index])) receivedBytes += manifest.entries[index].size
     }
-    callbacks.onProgress(receivedBytes, meta.fileSize, meta)
+    let lastReportedAt = 0
+    let lastReportedBytes = -1
+    const reportTreeProgress = (bytes: number): void => {
+      const now = Date.now()
+      if (bytes === lastReportedBytes || (bytes < meta.fileSize && now - lastReportedAt < 100)) return
+      lastReportedAt = now
+      lastReportedBytes = bytes
+      callbacks.onProgress(bytes, meta.fileSize, meta)
+    }
+    reportTreeProgress(receivedBytes)
 
     for (let index = verifiedIndex; index < manifest.entries.length; index += 1) {
       const entry = manifest.entries[index]
@@ -1591,14 +1742,14 @@ export class TcpTransferService {
         try { fs.mkdirSync(parent, true) } catch (_) {}
         const base = receivedBytes
         await this.writeEntryBytes(queue, destination, entry.size, (current: number) => {
-          callbacks.onProgress(base + current, meta.fileSize, meta)
+          reportTreeProgress(base + current)
         })
         const actual = await sha256FileAsync(destination)
         if (actual !== entry.sha256) {
           throw new Error(`目录树条目校验失败：${entry.path}`)
         }
         receivedBytes += entry.size
-        callbacks.onProgress(receivedBytes, meta.fileSize, meta)
+        reportTreeProgress(receivedBytes)
       }
       completed = index + 1
       this.saveTreeProgress(progressPath, meta.sha256, completed)

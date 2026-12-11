@@ -1,5 +1,7 @@
-import { UIContext } from '@kit.ArkUI'
-import { showPopupConfirmation } from '../common/PopupMaterial'
+import { promptAction } from '@kit.ArkUI'
+
+export type PresentPadConfirmation = (options: promptAction.ShowDialogOptions) =>
+  Promise<promptAction.ShowDialogSuccessResponse>
 
 /**
  * 集中管理 Pad 确认对话框，让页面状态代码只处理最终选择。
@@ -7,13 +9,13 @@ import { showPopupConfirmation } from '../common/PopupMaterial'
  */
 export class PadDialogService {
   async confirm(
-    context: UIContext,
+    present: PresentPadConfirmation,
     title: string,
     message: string,
     confirmText: string = '确认',
   ): Promise<boolean> {
     try {
-      const result = await showPopupConfirmation(context, {
+      const result = await present({
         title,
         message,
         buttons: [
@@ -28,13 +30,13 @@ export class PadDialogService {
   }
 
   async confirmReceive(
-    context: UIContext,
+    present: PresentPadConfirmation,
     sender: string,
     fileName: string,
     sizeText: string,
   ): Promise<boolean> {
     try {
-      const result = await showPopupConfirmation(context, {
+      const result = await present({
         title: `接收来自 ${sender} 的文件？`,
         message: `${fileName}\n大小：${sizeText}\n首次确认后会信任此设备。`,
         buttons: [
@@ -49,9 +51,9 @@ export class PadDialogService {
   }
 
   /** 返回 0 表示返回，1 表示取消并保留，2 表示取消并删除。 */
-  async cancellationPolicy(context: UIContext, title: string, message: string): Promise<number> {
+  async cancellationPolicy(present: PresentPadConfirmation, title: string, message: string): Promise<number> {
     try {
-      const result = await showPopupConfirmation(context, {
+      const result = await present({
         title,
         message,
         buttons: [

@@ -270,9 +270,8 @@ export function compareHistoryItems(left: TransferListItem, right: TransferListI
   return left.id < right.id ? -1 : 1
 }
 
-/** 进行中的任务排序：最近有进展的靠前，同样用发起时间与 id 兜底保证确定性。 */
+/** 进行中的任务固定按发起时间排序；进度与重连状态变化不能把列表重新洗牌。 */
 export function compareCurrentItems(left: TransferListItem, right: TransferListItem): number {
-  if (left.updatedAt !== right.updatedAt) return right.updatedAt - left.updatedAt
   if (left.startedAt !== right.startedAt) return right.startedAt - left.startedAt
   if (left.id === right.id) return 0
   return left.id < right.id ? -1 : 1

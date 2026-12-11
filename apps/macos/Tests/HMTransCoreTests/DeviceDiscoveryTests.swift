@@ -1,6 +1,6 @@
 import Darwin
 import Foundation
-import HMTransCore
+@testable import HMTransCore
 import Testing
 
 @Test("发现服务未运行时探测会报告错误而不是静默忽略")
@@ -42,4 +42,18 @@ func discoveryProbeRejectsInvalidAddress() throws {
     #expect(throws: HMTransError.self) {
         try service.probe(address: "not-an-ipv4-address")
     }
+}
+
+@Test("未配对设备只回普通发现；不确认信任、不回已回复的报文")
+func discoveryReplyDoesNotAcknowledgeUnknownDevices() {
+    let beacon = DeviceInfo(deviceName: "Fixture Phone", platform: "HarmonyOS",
+                            ip: "192.168.10.20", deviceId: "fixture-phone")
+    #expect(beacon.replyKind(isTrusted: false, sourceAddress: "192.168.10.20") == .discoveryOnly)
+    #expect(beacon.replyKind(isTrusted: false, sourceAddress: "203.0.113.20") == .none)
+    #expect(beacon.replyKind(isTrusted: true, sourceAddress: "192.168.10.20") == .trustedAcknowledgement)
+    let reply = DeviceInfo(deviceName: "Fixture Mac", platform: "macOS",
+                           ip: "192.168.10.10", deviceId: "fixture-mac", discoveryReply: true)
+    #expect(reply.acknowledgedDeviceId == nil)
+    #expect(reply.replyKind(isTrusted: false, sourceAddress: "192.168.10.10") == .none)
+    #expect(reply.replyKind(isTrusted: true, sourceAddress: "192.168.10.10") == .none)
 }

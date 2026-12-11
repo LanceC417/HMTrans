@@ -5,7 +5,7 @@ import { fileIo as fs, fileUri } from '@kit.CoreFileKit'
 import { fileNameFromUri, fileTypeLabel } from '../common/Formatters'
 import { errorText } from '../common/ErrorText'
 import { basenameForLog, logFlow } from '../common/TransferLog'
-import { buildStreamingTreeSource, buildTreeSource, treeHasEntries, TreeSource } from './TreeProtocol'
+import { buildStreamingTreeSource, buildTreeSource, TreeSource } from './TreeProtocol'
 import { sha256FileAsync } from './FileHashService'
 
 export interface SendableSource {
@@ -343,7 +343,6 @@ export class ArchiveService {
           hashCache.save()
         }
         logFlow('PREP-TREE-BUILD-END', `transferId=${transferId}|entries=${tree.entries.length}|files=${tree.fileCount}|bytes=${tree.totalSize}|version=${tree.version}|elapsed=${Date.now() - treeBuildStartedAt}`)
-        if (!treeHasEntries(tree)) throw new Error('所选文件夹为空，无法发送')
         onProgress(`已准备 ${tree.fileCount} 个文件，即将开始传输`)
         logFlow('PREP-END', `transferId=${transferId}|kind=tree-staged|files=${tree.fileCount}|elapsed=${Date.now() - prepareStartedAt}`)
         return {
@@ -449,7 +448,6 @@ export class ArchiveService {
         this.hashCache = new HashCache(`${stagingPath.substring(0, marker)}/HMTrans/Staging/HashCache.json`)
       }
     }
-    if (!treeHasEntries(tree)) throw new Error('所选文件夹为空，无法发送')
     return {
       uri: stagingPath,
       originalUri: originalUri ?? stagingPath,

@@ -5,7 +5,11 @@ export function stagingEntryBelongsToTransfer(entryName: string, transferId: str
   return entryName === transferId ||
     entryName === `${transferId}.part` ||
     entryName === `${transferId}.meta.json` ||
+    entryName === `${transferId}.part.blocks.jsonl` ||
     entryName === `${transferId}-unpack` ||
+    entryName === `${transferId}-tree` ||
+    entryName === `${transferId}-tree.manifest.json` ||
+    entryName === `${transferId}-tree.progress.json` ||
     (entryName.startsWith(`${transferId}-`) && entryName.endsWith('.zip'))
 }
 

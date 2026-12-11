@@ -27,6 +27,8 @@ enum PairingConfigurationStore {
     private final class Storage: @unchecked Sendable {
         let lock = NSLock()
         var cached: Configuration?
+        /// 默认走系统钥匙串；测试可注入内存实现，绝不触碰真实钥匙串。
+        var secretStore: any PairingSecretStore = KeychainPairingSecretStore()
     }
 
     private static let storage = Storage()
@@ -49,7 +51,15 @@ enum PairingConfigurationStore {
             let configuration = loadLocked()
             return configuration.trustedDeviceIDs.contains(deviceID)
                 && configuration.securityVersions?[deviceID] == hmTransSecurityVersion
-                && configuration.sharedSecrets?[deviceID]?.count == 64
+                && storedSecretLocked(configuration, deviceID: deviceID) != nil
+        }
+    }
+
+    /// 仅用于测试：注入内存密钥存储并清空缓存，避免测试读写真实钥匙串/配置。
+    static func useSecretStoreForTesting(_ store: any PairingSecretStore) {
+        storage.lock.withLock {
+            storage.secretStore = store
+            storage.cached = nil
         }
     }
 
@@ -66,12 +76,21 @@ enum PairingConfigurationStore {
                 configuration.trustedFingerprints[deviceID] = fingerprint
             }
             if let sharedSecret, sharedSecret.count == 64 {
-                var secrets = configuration.sharedSecrets ?? [:]
-                secrets[deviceID] = sharedSecret.lowercased()
-                configuration.sharedSecrets = secrets
+                let normalized = sharedSecret.lowercased()
                 var versions = configuration.securityVersions ?? [:]
                 versions[deviceID] = securityVersion
                 configuration.securityVersions = versions
+                // 优先写入钥匙串；只有在钥匙串不可用时才回退到受限权限的 JSON。
+                if storage.secretStore.store(secret: normalized, for: deviceID) {
+                    configuration.sharedSecrets?.removeValue(forKey: deviceID)
+                    if configuration.sharedSecrets?.isEmpty == true {
+                        configuration.sharedSecrets = nil
+                    }
+                } else {
+                    var secrets = configuration.sharedSecrets ?? [:]
+                    secrets[deviceID] = normalized
+                    configuration.sharedSecrets = secrets
+                }
             }
             saveLocked(configuration)
         }
@@ -82,7 +101,7 @@ enum PairingConfigurationStore {
         return storage.lock.withLock {
             let configuration = loadLocked()
             guard configuration.securityVersions?[deviceID] == hmTransSecurityVersion else { return nil }
-            return configuration.sharedSecrets?[deviceID]
+            return storedSecretLocked(configuration, deviceID: deviceID)
         }
     }
 
@@ -91,7 +110,7 @@ enum PairingConfigurationStore {
             let configuration = loadLocked()
             guard configuration.trustedDeviceIDs.contains(deviceID),
                   configuration.securityVersions?[deviceID] == hmTransSecurityVersion,
-                  configuration.sharedSecrets?[deviceID]?.count == 64 else { return nil }
+                  storedSecretLocked(configuration, deviceID: deviceID) != nil else { return nil }
             return configuration.trustedFingerprints[deviceID]
         }
     }
@@ -105,7 +124,7 @@ enum PairingConfigurationStore {
             return configuration.trustedDeviceIDs.contains(deviceID)
                 && configuration.trustedFingerprints[deviceID] == fingerprint
                 && configuration.securityVersions?[deviceID] == hmTransSecurityVersion
-                && configuration.sharedSecrets?[deviceID]?.count == 64
+                && storedSecretLocked(configuration, deviceID: deviceID) != nil
         }
     }
 
@@ -117,6 +136,7 @@ enum PairingConfigurationStore {
             configuration.trustedFingerprints.removeValue(forKey: deviceID)
             configuration.sharedSecrets?.removeValue(forKey: deviceID)
             configuration.securityVersions?.removeValue(forKey: deviceID)
+            _ = storage.secretStore.removeSecret(for: deviceID)
             saveLocked(configuration)
         }
     }
@@ -124,9 +144,20 @@ enum PairingConfigurationStore {
     private static func loadLocked() -> Configuration {
         if let cached = storage.cached { return cached }
         if let data = try? Data(contentsOf: configurationURL),
-           let decoded = try? JSONDecoder().decode(Configuration.self, from: data),
+           var decoded = try? JSONDecoder().decode(Configuration.self, from: data),
            !decoded.deviceID.isEmpty,
            !decoded.fingerprint.isEmpty {
+            setPrivatePermissions(configurationURL, isDirectory: false)
+            // 旧版本把长期密钥明文写在 JSON 里：加载时迁移到钥匙串。
+            // 迁移失败的条目继续留在 0600 文件中，绝不因迁移而丢失合法配对。
+            if let secrets = decoded.sharedSecrets, !secrets.isEmpty {
+                let remaining = migratePairingSecrets(secrets, to: storage.secretStore)
+                if remaining != secrets {
+                    decoded.sharedSecrets = remaining.isEmpty ? nil : remaining
+                    _ = saveLocked(decoded)
+                    return decoded
+                }
+            }
             storage.cached = decoded
             return decoded
         }
@@ -152,15 +183,33 @@ enum PairingConfigurationStore {
         return configuration
     }
 
+    /// 读取长期密钥：钥匙串优先，其次才是迁移未完成的受限 JSON。
+    private static func storedSecretLocked(_ configuration: Configuration, deviceID: String) -> String? {
+        if let keychainSecret = storage.secretStore.secret(for: deviceID), keychainSecret.count == 64 {
+            return keychainSecret.lowercased()
+        }
+        if let fileSecret = configuration.sharedSecrets?[deviceID], fileSecret.count == 64 {
+            return fileSecret.lowercased()
+        }
+        return nil
+    }
+
+    private static func setPrivatePermissions(_ url: URL, isDirectory: Bool) {
+        try? FileManager.default.setAttributes(
+            [.posixPermissions: isDirectory ? 0o700 : 0o600],
+            ofItemAtPath: url.path
+        )
+    }
+
     @discardableResult
     private static func saveLocked(_ configuration: Configuration) -> Bool {
         do {
-            try FileManager.default.createDirectory(
-                at: configurationURL.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
+            let directory = configurationURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            setPrivatePermissions(directory, isDirectory: true)
             let data = try JSONEncoder().encode(configuration)
             try data.write(to: configurationURL, options: [.atomic])
+            setPrivatePermissions(configurationURL, isDirectory: false)
             storage.cached = configuration
             return true
         } catch {

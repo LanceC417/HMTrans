@@ -3,6 +3,10 @@ import Foundation
 
 public let hmTransSecurityVersion = 1
 
+/// 一次配对挑战的有效期。挑战本身只用于证明「持有当前六位码」，
+/// 必须在短窗口内完成确认；接收端剩余的配对码展示窗口可能更短，取两者较小值。
+public let hmTransPairingChallengeTTLSeconds: Int64 = 120
+
 /// 接收端批准一次配对时返回当前仍有效的六位码；只有握手证明通过后才落盘长期密钥。
 public struct PairingAuthorization: @unchecked Sendable {
     public let code: String
@@ -70,6 +74,9 @@ struct PairingInitiatorState: Sendable {
     }
 
     func answer(_ challenge: PairingChallenge) throws -> (PairingConfirmation, String) {
+        if challenge.accepted && challenge.isExpired() {
+            throw HMTransError.rejected("配对挑战已过期，请刷新配对码后重试")
+        }
         guard challenge.accepted,
               challenge.requestId == request.requestId,
               challenge.securityVersion == hmTransSecurityVersion,
@@ -118,12 +125,15 @@ struct PairingResponderState: Sendable {
         let secret = try privateKey.sharedSecretFromKeyAgreement(with: requester)
         let transcript = request.authenticationTranscript(responderPublicKey: responderPublicKey)
         let keys = PairingDerivedKeys(sharedSecret: secret, code: normalizedCode, transcript: transcript)
+        let issuedAt = Int64(Date().timeIntervalSince1970 * 1_000)
         challenge = PairingChallenge(
             accepted: true,
             requestId: request.requestId,
             responderPublicKey: responderPublicKey,
             proof: hmacSHA256(key: keys.authenticationKey, text: "responder|\(transcript)").hexString,
-            securityVersion: hmTransSecurityVersion
+            securityVersion: hmTransSecurityVersion,
+            issuedAt: issuedAt,
+            expiresAt: issuedAt + hmTransPairingChallengeTTLSeconds * 1_000
         )
         expectedConfirmation = hmacSHA256(key: keys.authenticationKey, text: "requester|\(transcript)")
         masterSecret = keys.masterKey.withUnsafeBytes { Data($0).hexString }

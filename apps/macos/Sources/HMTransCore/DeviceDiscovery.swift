@@ -17,6 +17,7 @@ public struct DeviceInfo: Codable, Hashable, Identifiable, Sendable {
     public let networkName: String?
     public let identityFingerprint: String?
     public let acknowledgedDeviceId: String?
+    public let discoveryReply: Bool?
     public let screenCastPort: UInt16?
     public let screenCastProtocolVersion: String?
     public let screenCastCapabilities: [String]?
@@ -35,6 +36,7 @@ public struct DeviceInfo: Codable, Hashable, Identifiable, Sendable {
         networkName: String? = nil,
         identityFingerprint: String? = nil,
         acknowledgedDeviceId: String? = nil,
+        discoveryReply: Bool? = nil,
         screenCastPort: UInt16? = nil,
         screenCastProtocolVersion: String? = nil,
         screenCastCapabilities: [String]? = nil,
@@ -51,6 +53,7 @@ public struct DeviceInfo: Codable, Hashable, Identifiable, Sendable {
         self.networkName = networkName
         self.identityFingerprint = identityFingerprint
         self.acknowledgedDeviceId = acknowledgedDeviceId
+        self.discoveryReply = discoveryReply
         self.screenCastPort = screenCastPort
         self.screenCastProtocolVersion = screenCastProtocolVersion
         self.screenCastCapabilities = screenCastCapabilities
@@ -63,6 +66,20 @@ public struct DeviceInfo: Codable, Hashable, Identifiable, Sendable {
     }
 }
 
+enum DiscoveryReplyKind: Equatable {
+    case none, trustedAcknowledgement, discoveryOnly
+}
+
+extension DeviceInfo {
+    /// Nearby discovery is not evidence of pairing, trust, or reachability.
+    func replyKind(isTrusted: Bool, sourceAddress: String) -> DiscoveryReplyKind {
+        guard discoveryReply != true else { return .none }
+        if isTrusted { return .trustedAcknowledgement }
+        // Reply to the actual LAN socket source only; never an address advertised in the payload.
+        return acknowledgedDeviceId == nil && isPrivateIPv4(sourceAddress) ? .discoveryOnly : .none
+    }
+}
+
 public final class DiscoveryService: @unchecked Sendable {
     private let listenQueue = DispatchQueue(label: "HMTrans.Discovery.Listen", qos: .utility)
     private let beaconQueue = DispatchQueue(label: "HMTrans.Discovery.Beacon", qos: .utility)
@@ -70,6 +87,7 @@ public final class DiscoveryService: @unchecked Sendable {
     private var socketFd: Int32 = -1
     private var running = false
     private var directedReplyAt: [String: Date] = [:]
+    private var lastDiscoveryOnlyReplyAt: Date = .distantPast
     private let selfDeviceId: String
     private let deviceName: String
     private let platform: String
@@ -220,6 +238,7 @@ public final class DiscoveryService: @unchecked Sendable {
                         networkName: device.networkName,
                         identityFingerprint: device.identityFingerprint,
                         acknowledgedDeviceId: device.acknowledgedDeviceId,
+                        discoveryReply: device.discoveryReply,
                         screenCastPort: device.screenCastPort,
                         screenCastProtocolVersion: device.screenCastProtocolVersion,
                         screenCastCapabilities: device.screenCastCapabilities,
@@ -227,10 +246,14 @@ public final class DiscoveryService: @unchecked Sendable {
                     )
                 }
                 onDevice(device)
-                // 广播只表示“附近可发现”；带确认 ID 的单播心跳只发给仍受信任的身份。
-                // 因此解除配对通知丢失时，也不会让另一端长期保持虚假的已连接状态。
-                if shouldAcknowledge(device) {
-                    sendDirectedBeaconIfNeeded(fd: fd, deviceId: device.deviceId, address: peerIP)
+                // Some networks deliver the phone’s beacon to the Mac but not the reverse
+                // broadcast. An unknown peer gets a unicast discovery reply without any ACK.
+                switch device.replyKind(isTrusted: shouldAcknowledge(device), sourceAddress: remoteIP) {
+                case .none: break
+                case .trustedAcknowledgement:
+                    sendDirectedBeaconIfNeeded(fd: fd, deviceId: device.deviceId, address: peerIP, trusted: true)
+                case .discoveryOnly:
+                    sendDirectedBeaconIfNeeded(fd: fd, deviceId: device.deviceId, address: remoteIP, trusted: false)
                 }
             } catch {
                 discoveryLog.error("Discovery packet decode failed: \(String(describing: error), privacy: .public)")
@@ -238,10 +261,12 @@ public final class DiscoveryService: @unchecked Sendable {
         }
     }
 
-    private func sendDirectedBeaconIfNeeded(fd: Int32, deviceId: String, address: String) {
+    private func sendDirectedBeaconIfNeeded(fd: Int32, deviceId: String, address: String, trusted: Bool) {
         let now = Date()
         lock.lock()
-        if let last = directedReplyAt[deviceId], now.timeIntervalSince(last) < 2 {
+        let rateKey = trusted ? "trusted:\(deviceId)" : "discovery:\(address)"
+        if (!trusted && now.timeIntervalSince(lastDiscoveryOnlyReplyAt) < 0.25) ||
+            directedReplyAt[rateKey].map({ now.timeIntervalSince($0) < 2 }) == true {
             lock.unlock()
             return
         }
@@ -254,7 +279,8 @@ public final class DiscoveryService: @unchecked Sendable {
                 }
             }
         }
-        directedReplyAt[deviceId] = now
+        directedReplyAt[rateKey] = now
+        if !trusted { lastDiscoveryOnlyReplyAt = now }
         lock.unlock()
         let info = DeviceInfo(
             deviceName: deviceName,
@@ -264,7 +290,8 @@ public final class DiscoveryService: @unchecked Sendable {
             deviceId: selfDeviceId,
             systemVersion: ProcessInfo.processInfo.operatingSystemVersionString,
             identityFingerprint: identityFingerprint,
-            acknowledgedDeviceId: deviceId,
+            acknowledgedDeviceId: trusted ? deviceId : nil,
+            discoveryReply: trusted ? nil : true,
             screenCastPort: screenCastPort,
             screenCastProtocolVersion: screenCastProtocolVersion,
             screenCastCapabilities: ["receive-h264", "multi-cast-2", "network-test-v1"],
@@ -273,10 +300,12 @@ public final class DiscoveryService: @unchecked Sendable {
         guard let data = try? JSONEncoder().encode(info) else { return }
         // 广播优先：部分手机 VPN/系统策略会拒绝局域网 UDP 单播，但仍能收到广播。
         // 回执里带 acknowledgedDeviceId，只有目标设备会把它当作双向确认。
-        do {
-            try sendBroadcasts(fd: fd, data: data, port: discoveryPort)
-        } catch {
-            discoveryLog.error("Acknowledgement broadcast failed peer=\(deviceId, privacy: .public): \(String(describing: error), privacy: .public)")
+        if trusted {
+            do {
+                try sendBroadcasts(fd: fd, data: data, port: discoveryPort)
+            } catch {
+                discoveryLog.error("Acknowledgement broadcast failed peer=\(deviceId, privacy: .public): \(String(describing: error), privacy: .public)")
+            }
         }
         do {
             try sendDatagram(fd: fd, data: data, address: address, port: discoveryPort)

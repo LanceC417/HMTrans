@@ -14,11 +14,24 @@ import {
 } from '../common/Protocol'
 import {
   authenticatedUnpairRequest,
-  HMTRANS_SECURITY_VERSION,
   PairingInitiatorSession,
   verifyFileMetaAuthentication,
   verifyUnpairRequest,
 } from '../common/PairingSecurity'
+import { humanizeReceiveRejection } from '../services/ReceiveLimits'
+import {
+  humanizePairingRejection,
+  humanizePairingRequestError,
+  pairRequestExpiredText,
+  pairingCodeStillValid,
+  pairingConfirmationStatusText,
+  pairingConfirmationTimeoutMs,
+  pairingFingerprintPrefix,
+  pairingRequestEligible,
+  pairingRequestRejectedText,
+  pairingRequesterDisplayName,
+  pairingWaitingText,
+} from './PairingConfirmationPolicy'
 import { fileTypeLabel, formatBytes, nowText } from '../common/Formatters'
 import { errorText } from '../common/ErrorText'
 import { logFlow, logWarn } from '../common/TransferLog'
@@ -80,6 +93,7 @@ export class PadNetworkController {
   private lastLinkProbeAttemptAt: Map<string, number> = new Map()
   /** 上一次推给界面的在线设备集合，避免时间流逝（TTL 到期）不触发 ArkUI 刷新。 */
   private lastPublishedAliveIds: Array<string> = []
+  private lastVerifiedIncomingAt: Map<string, number> = new Map()
   private linkProbeTimer?: number
 
   constructor(host: PadNetworkHost) {
@@ -150,6 +164,8 @@ export class PadNetworkController {
     if (this.host.discoveryEnabled) {
       if (!this.host.discoveryService) {
         await this.restartDiscovery()
+      } else {
+        this.host.discoveryService.announce().catch(() => {})
       }
     } else {
       await this.stopDiscovery()
@@ -173,6 +189,19 @@ export class PadNetworkController {
           // socket 回调回到 ArkTS 运行时；传输模型与持久化不能依赖页面是否正在显示。
           const progressValue = total > 0 ? Math.floor(current / total * 100) : 100
           if (meta) {
+            const peerId = meta.senderDeviceId ?? ''
+            if (current > 0 && peerId.length > 0 && this.host.isTrusted(peerId) &&
+              this.host.identityMatches(peerId, meta.senderFingerprint) &&
+              Date.now() - (this.lastVerifiedIncomingAt.get(peerId) ?? 0) >= 1000) {
+              const peer = this.host.nearbyDevices.find((device: DeviceInfo) => device.deviceId === peerId) ??
+                this.host.persistedDevice(peerId)
+              if (peer) {
+                // 校验过的入站传输仍有数据时，用实际传输作为连接证据；限制 UI 刷新频率。
+                this.lastVerifiedIncomingAt.set(peerId, Date.now())
+                this.markLinkAlive(peer)
+                this.refreshLinkStateUiIfChanged()
+              }
+            }
             this.beginIncomingTransfer(meta)
             this.host.updateCurrentTransfer(meta.transferId, progressValue,
               this.host.progressDetail(meta.transferId, current, total))
@@ -251,12 +280,41 @@ export class PadNetworkController {
           return false
         },
         onPairingCode: async (request: PairingRequest) => {
-          const accepted = this.host.pairingSeconds > 0 &&
-            request.targetDeviceId === this.host.deviceId &&
-            request.targetFingerprint === this.host.identityFingerprint &&
-            request.requesterFingerprint.length > 0 &&
-            request.securityVersion === HMTRANS_SECURITY_VERSION
-          return accepted ? this.host.pairingCode : undefined
+          const deviceName = pairingRequesterDisplayName(request.requesterName, request.requesterPlatform)
+          // 只有目标身份、安全版本与配对码窗口都匹配时才值得打扰用户。
+          if (!pairingRequestEligible(request, this.host.deviceId, this.host.identityFingerprint,
+            this.host.pairingSeconds)) {
+            this.host.runOnUi(() => {
+              this.host.statusText = pairingRequestRejectedText(deviceName)
+            })
+            return undefined
+          }
+          const timeoutMs = pairingConfirmationTimeoutMs(this.host.pairingSeconds)
+          if (timeoutMs <= 0) {
+            this.host.runOnUi(() => {
+              this.host.statusText = pairRequestExpiredText(deviceName)
+            })
+            return undefined
+          }
+          // 必须由接收方用户显式确认：关闭、拒绝或超时都返回 undefined，绝不返回配对码，
+          // 也不会提前写入信任；信任只由 onPairingEstablished（握手成功）建立。
+          const presentedCode = this.host.pairingCode
+          const outcome = await this.host.confirmPairing(deviceName, request.requesterPlatform,
+            pairingFingerprintPrefix(request.requesterFingerprint), timeoutMs)
+          if (outcome !== 'approved') {
+            this.host.runOnUi(() => {
+              this.host.statusText = pairingConfirmationStatusText(deviceName, outcome)
+            })
+            return undefined
+          }
+          // 确认期间配对码可能已自动轮换，旧码必须作废而不能继续用于握手。
+          if (!pairingCodeStillValid(presentedCode, this.host.pairingCode, this.host.pairingSeconds)) {
+            this.host.runOnUi(() => {
+              this.host.statusText = pairRequestExpiredText(deviceName)
+            })
+            return undefined
+          }
+          return presentedCode
         },
         onPairingEstablished: async (request: PairingRequest, sharedSecret: string) => {
             await this.host.trustDevice(request.requesterDeviceId, request.requesterFingerprint, sharedSecret)
@@ -330,6 +388,7 @@ export class PadNetworkController {
     if (reason.indexOf('insufficient_space') >= 0) return 'STO-SPACE-001'
     if (reason.indexOf('hash_mismatch') >= 0) return 'TRN-HASH-001'
     if (reason.indexOf('archive') >= 0 || reason.indexOf('decompress') >= 0) return 'ARC-UNPACK-001'
+    if (reason.indexOf('file_too_large') >= 0 || reason.indexOf('tree_too_large') >= 0) return 'TRN-LIMIT-001'
     return 'TRN-RECV-002'
   }
 
@@ -337,7 +396,7 @@ export class PadNetworkController {
     if (reason.indexOf('insufficient_space') >= 0) return '存储空间不足，请清理空间后点击重试'
     if (reason.indexOf('hash_mismatch') >= 0) return '文件校验失败，可由发送端重试'
     if (reason.indexOf('archive') >= 0 || reason.indexOf('decompress') >= 0) return '文件夹归档无效或解压失败'
-    return `接收失败：${reason}`
+    return `接收失败：${humanizeReceiveRejection(reason)}`
   }
 
   async startDiscovery(): Promise<void> {
@@ -770,6 +829,15 @@ export class PadNetworkController {
 
   private markDeviceOffline(device: DeviceInfo): void {
     const id = device.deviceId
+    const latestTransfer = this.lastVerifiedIncomingAt.get(id) ?? 0
+    if (this.host.isTrusted(id) && Date.now() - latestTransfer < LINK_WATCH_ALIVE_TTL_MS) {
+      // 保活探针这一刻失败，不能覆盖刚收到的可信传输进度。
+      this.linkAliveAt.set(id, latestTransfer)
+      this.linkFailureStreak.delete(id)
+      this.armLinkLeaseExpiry(device)
+      return
+    }
+    this.lastVerifiedIncomingAt.delete(id)
     this.linkAliveAt.delete(id)
     const expiryTimer = this.linkLeaseTimers.get(id)
     if (expiryTimer !== undefined) clearTimeout(expiryTimer)
@@ -1397,16 +1465,20 @@ export class PadNetworkController {
       this.notifyUnpairWithRetry(device, request)
     }
     await this.host.forgetTrustedDevice(device.deviceId, `已移除设备：${device.deviceName}`)
+    // 解除信任不关闭发现，也不要求用户从 Mac 反过来发起配对。
+    this.host.discoveryService?.announce().catch(() => {})
   }
 
   async submitPairing(): Promise<void> {
+    if (this.host.pairingSubmitting) return
     const device = this.host.pairingTarget
     if (!device || this.host.pairingInput.length !== 6) {
       this.host.statusText = '请输入六位配对码'
       return
     }
+    this.host.pairingSubmitting = true
     try {
-      this.host.statusText = `正在校验 ${device.deviceName} 的配对码`
+      this.host.statusText = `已向 ${device.deviceName} 发送配对请求，等待对方点击允许配对`
       const session = new PairingInitiatorSession({
         requesterDeviceId: this.host.deviceId,
         requesterName: this.host.localDeviceName(),
@@ -1419,10 +1491,20 @@ export class PadNetworkController {
         targetFingerprint: device.identityFingerprint ?? '',
         code: this.host.pairingInput,
       })
-      const outcome = await this.host.transferService.requestPairing(device.ip, device.port, session)
+      // 对端接收方现在需要用户显式点“允许配对”，challenge 最长可能等约 180 秒。
+      // 用户关闭配对弹层（pairingTarget 被清空）时通过 isCancelled 立即中止等待。
+      const targetDeviceId = device.deviceId
+      const outcome = await this.host.transferService.requestPairing(device.ip, device.port, session, {
+        onWaiting: (stage: 'challenge' | 'response'): void => {
+          this.host.statusText = pairingWaitingText(device.deviceName, stage)
+        },
+        isCancelled: (): boolean => {
+          const currentTarget = this.host.pairingTarget
+          return !currentTarget || currentTarget.deviceId !== targetDeviceId
+        },
+      })
       if (!outcome.response.accepted || !outcome.sharedSecret) {
-        this.host.statusText = outcome.response.reason === 'protocol_incompatible' ?
-          '配对失败：双端协议版本不一致，请更新到同一版本' : '配对失败：配对码错误或已过期'
+        this.host.statusText = `配对失败：${humanizePairingRejection(outcome.response.reason ?? '')}`
         return
       }
       await this.host.trustDevice(device.deviceId, device.identityFingerprint, outcome.sharedSecret)
@@ -1434,8 +1516,13 @@ export class PadNetworkController {
       this.host.showToast(`已与 ${device.deviceName} 完成配对`)
     } catch (err) {
       const detail = errorText(err)
-      this.host.statusText = `配对失败：无法连接对方接收服务（${detail}）`
-      this.host.showToast('配对失败，请确认 Mac 接收服务正在运行')
+      const reason = humanizePairingRequestError(detail)
+      this.host.statusText = `配对失败：${reason}`
+      if (detail.indexOf('pairing_cancelled') < 0) {
+        this.host.showToast('配对未完成，请按状态提示重试')
+      }
+    } finally {
+      this.host.pairingSubmitting = false
     }
   }
 

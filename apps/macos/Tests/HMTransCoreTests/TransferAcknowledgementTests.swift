@@ -182,7 +182,7 @@ private func exerciseFinalResult(dropFirstResult: Bool, acknowledge: Bool) async
     let port = UInt16.random(in: 61_000...63_000)
     let receiver = PersistentFileReceiver()
     let received = ReceivedTransferBox()
-    try receiver.start(port: port, outputDirectory: output.path, shouldAccept: { _ in true }) { result in
+    try receiver.start(port: port, outputDirectory: output.path, shouldAccept: { _ in .accept }) { result in
         if case .success(let file) = result { received.record(file) }
     }
     defer { receiver.stop() }

@@ -129,7 +129,7 @@ func runReceive(_ options: Options) throws {
         shouldAccept: { meta in
             guard verifyFileMetaAuthentication(meta, sharedSecret: sharedSecret) else {
                 print("拒绝：文件元数据认证失败")
-                return false
+                return .reject(reason: "authentication_failed")
             }
             print("")
             print("收到文件请求：")
@@ -138,7 +138,7 @@ func runReceive(_ options: Options) throws {
             print("  SHA-256：\(meta.sha256)")
             print("是否接收？[y/N]: ", terminator: "")
             let answer = readLine()?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            return answer == "y" || answer == "yes"
+            return answer == "y" || answer == "yes" ? .accept : .reject(reason: "user_rejected")
         },
         onProgress: { _, current, total in
             printProgress(prefix: "接收中", current: current, total: total)

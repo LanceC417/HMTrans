@@ -54,7 +54,7 @@ func directoryTreeTransferCompletesOverLoopback() async throws {
     let receivedBox = ReceivedTreeBox()
     // 与断点续传测试（58000...60000）错开端口段，避免并行执行抢占。
     let port = UInt16.random(in: 60_100...62_000)
-    try receiver.start(port: port, outputDirectory: outputDirectory.path, shouldAccept: { _ in true }) { result in
+    try receiver.start(port: port, outputDirectory: outputDirectory.path, shouldAccept: { _ in .accept }) { result in
         if case .success(let file) = result { receivedBox.record(file) }
     }
     defer { receiver.stop() }
@@ -85,8 +85,8 @@ func directoryTreeTransferCompletesOverLoopback() async throws {
 
 /// tree-v2：清单不含逐文件哈希，哈希以「字节 + HMAC 尾帧」的方式随流发送。
 /// 端到端验证结构清单、逐条目流式计算校验、空文件、空目录与嵌套目录。
-@Test("tree-v2 结构清单 + 哈希尾帧可在回环完成接收")
-func streamingTreeTransferCompletesOverLoopback() async throws {
+@Test("tree-v2 回环可接收普通及纯空目录", arguments: [false, true])
+func streamingTreeTransferCompletesOverLoopback(emptyRoot: Bool) async throws {
     let fileManager = FileManager.default
     let root = fileManager.temporaryDirectory
         .appendingPathComponent("HMTransStreamTree-\(UUID().uuidString)", isDirectory: true)
@@ -97,31 +97,33 @@ func streamingTreeTransferCompletesOverLoopback() async throws {
     try fileManager.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
     defer { try? fileManager.removeItem(at: root) }
 
-    let nestedDirectory = sourceDirectory.appendingPathComponent("nested", isDirectory: true)
-    try fileManager.createDirectory(at: nestedDirectory, withIntermediateDirectories: true)
-    try fileManager.createDirectory(
-        at: sourceDirectory.appendingPathComponent("empty", isDirectory: true),
-        withIntermediateDirectories: true
-    )
     let alphaData = Data("alpha".utf8)
     let betaData = Data(repeating: 0x3C, count: 700_001)
-    let emptyData = Data()
-    try alphaData.write(to: sourceDirectory.appendingPathComponent("alpha.txt"))
-    try betaData.write(to: nestedDirectory.appendingPathComponent("beta.bin"))
-    try emptyData.write(to: nestedDirectory.appendingPathComponent("empty.txt"))
+    if !emptyRoot {
+        let nestedDirectory = sourceDirectory.appendingPathComponent("nested", isDirectory: true)
+        try fileManager.createDirectory(at: nestedDirectory, withIntermediateDirectories: true)
+        try fileManager.createDirectory(
+            at: sourceDirectory.appendingPathComponent("empty", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        try alphaData.write(to: sourceDirectory.appendingPathComponent("alpha.txt"))
+        try betaData.write(to: nestedDirectory.appendingPathComponent("beta.bin"))
+        try Data().write(to: nestedDirectory.appendingPathComponent("empty.txt"))
+    }
 
-    let source = try buildStreamingTreeSource(root: sourceDirectory, transferId: "stream-tree-test")
+    let transferID = UUID().uuidString
+    let source = try buildStreamingTreeSource(root: sourceDirectory, transferId: transferID)
     #expect(source.treeVersion == 2)
-    #expect(source.fileCount == 3)
+    #expect(source.fileCount == (emptyRoot ? 0 : 3))
     #expect(source.entries.allSatisfy { $0.entry.isDirectory || $0.entry.sha256 == nil })
-    #expect(source.totalSize == Int64(alphaData.count + betaData.count))
+    #expect(source.totalSize == (emptyRoot ? 0 : Int64(alphaData.count + betaData.count)))
 
     let sharedSecret = String(repeating: "ab", count: 32)
     let receiver = PersistentFileReceiver()
     receiver.setTreeEntrySecretProvider { _ in sharedSecret }
     let receivedBox = ReceivedTreeBox()
     let port = UInt16.random(in: 62_100...63_500)
-    try receiver.start(port: port, outputDirectory: outputDirectory.path, shouldAccept: { _ in true }) { result in
+    try receiver.start(port: port, outputDirectory: outputDirectory.path, shouldAccept: { _ in .accept }) { result in
         if case .success(let file) = result { receivedBox.record(file) }
     }
     defer { receiver.stop() }
@@ -131,7 +133,7 @@ func streamingTreeTransferCompletesOverLoopback() async throws {
         source: source,
         host: "127.0.0.1",
         port: port,
-        transferId: "stream-tree-test",
+        transferId: transferID,
         senderDeviceId: "pad-stream-test",
         sharedSecret: sharedSecret
     )
@@ -142,6 +144,10 @@ func streamingTreeTransferCompletesOverLoopback() async throws {
     let receivedURL = try #require(receivedBox.load()?.url)
 
     #expect(receivedURL.lastPathComponent == "图库")
+    if emptyRoot {
+        #expect(try fileManager.contentsOfDirectory(atPath: receivedURL.path).isEmpty)
+        return
+    }
     #expect(try Data(contentsOf: receivedURL.appendingPathComponent("alpha.txt")) == alphaData)
     #expect(try Data(contentsOf: receivedURL.appendingPathComponent("nested/beta.bin")) == betaData)
     #expect(try Data(contentsOf: receivedURL.appendingPathComponent("nested/empty.txt")).isEmpty)
@@ -177,7 +183,7 @@ func dedupeSkipsUnchangedEntries() async throws {
     receiver.setTreeCatalog(catalog)
     let box = ReceivedTreeBox()
     let port = UInt16.random(in: 63_600...65_000)
-    try receiver.start(port: port, outputDirectory: outputDirectory.path, shouldAccept: { _ in true }) { result in
+    try receiver.start(port: port, outputDirectory: outputDirectory.path, shouldAccept: { _ in .accept }) { result in
         if case .success(let file) = result { box.record(file) }
     }
     defer { receiver.stop() }

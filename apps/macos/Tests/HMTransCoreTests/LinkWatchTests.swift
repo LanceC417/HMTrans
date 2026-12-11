@@ -10,7 +10,7 @@ func linkWatchReportsClosedPeer() async throws {
     receiver.setSelfDeviceID("fixture-pad")
     receiver.setLinkWatchAuthentication({ $0 == "fixture-mac" ? secret : nil }, onPresence: { _, _ in })
     let port = UInt16.random(in: 37000...49000)
-    try receiver.start(port: port, outputDirectory: NSTemporaryDirectory(), shouldAccept: { _ in false },
+    try receiver.start(port: port, outputDirectory: NSTemporaryDirectory(), shouldAccept: { _ in .reject(reason: "user_rejected") },
                        onConnectionResult: { _ in })
     defer { receiver.stop() }
     try await Task.sleep(for: .milliseconds(170))
